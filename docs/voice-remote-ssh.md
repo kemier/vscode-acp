@@ -38,8 +38,12 @@ client       ──  acp.capture.localRecorderEvent (audioFlowing / naturalExit)
 ```
 
 `stop` returns the WAV as base64; the remote host writes it to its temp dir and
-runs the existing STT + Voice Memory pipeline. **Capture is local, transcription
-stays remote** — the STT endpoint and any API key never leave the remote host.
+runs the existing STT + Voice Memory pipeline. While the take is open the
+companion also pushes each new ~300ms of PCM as an `audioChunk` event. The
+remote host sends each fresh ~2s slice to the existing `POST /inference`
+endpoint and appends that text in the composer. On stop, only audio past the
+last shown slice is decoded. **Capture is local, transcription stays remote**
+— the STT endpoint and any API key never leave the remote host.
 
 Two capture backends run on the client, both shared with the main extension:
 `src/voice/AudioRecorder.ts` (SoX/`arecord`/ffmpeg — silence auto-stop, the

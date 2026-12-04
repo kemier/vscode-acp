@@ -24,6 +24,12 @@ export interface RecorderStartOptions {
   onNaturalExit?: () => void;
   /** Samples are actually arriving (BT profile switch finished) — safe to speak. */
   onAudioFlowing?: (elapsedMs: number) => void;
+  /**
+   * Newly captured 16-bit mono PCM, emitted while the take is still open.
+   * The host forwards each slice to the STT server so text can appear before
+   * the user clicks stop. MCI has no growing file, so it never fires this.
+   */
+  onPcmChunk?: (pcm: Buffer, sampleRate: number) => void;
 }
 
 export interface VoiceRecorder {

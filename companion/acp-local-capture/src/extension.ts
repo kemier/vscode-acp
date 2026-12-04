@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { AudioRecorder, resolveRecorderCommand, resolveBinaryPath } from '../../../src/voice/AudioRecorder';
+import { createWavTail, readNewPcm, WavTail } from '../../../src/voice/WavTail';
 import { VoiceRecorder } from '../../../src/voice/VoiceRecorder';
 import { MciRecorder } from '../../../src/voice/MciRecorder';
 import {
@@ -26,10 +27,12 @@ import {
  * `display-capture` by Permissions Policy.
  *
  * Commands from every extension host share one main-thread registry, so the
- * remote ACP Client drives these recorders purely by command id. Audio is
- * returned as base64 WAV and video as base64 MP4, then transcribed/analyzed
- * remotely — nothing but the take crosses the wire, no STT or vision
- * credentials are needed on the client.
+ * remote ACP Client drives these recorders purely by command id. While the
+ * take is open, new PCM is pushed as `audioChunk` events (about every 300ms)
+ * so the remote host can transcribe it before the user stops. `stop` still
+ * returns the finished WAV as base64. Video is returned as base64 MP4.
+ * Nothing but the take crosses the wire; no STT or vision credentials are
+ * needed on the client.
  *
  * The recorder implementations are shared verbatim with the main extension
  * (`src/voice/AudioRecorder.ts`, `src/vision/WindowRecorder.ts`), so SoX
@@ -56,6 +59,8 @@ interface StartArgs {
   maxDurationSec?: number;
   recorderBackend?: RecorderBackend;
   eventCommand?: string;
+  /** When true, tail the WAV and emit audioChunk events while recording. */
+  streamAudio?: boolean;
 }
 
 interface Take {
@@ -64,6 +69,8 @@ interface Take {
   backend: 'mci' | 'binary';
   filePath: string;
   eventCommand?: string;
+  tail: WavTail;
+  tailTimer?: ReturnType<typeof setInterval>;
 }
 
 const takes = new Map<string, Take>();
@@ -96,7 +103,34 @@ function emit(take: Take, payload: Record<string, unknown>): void {
   );
 }
 
+function stopTail(take: Take): void {
+  if (take.tailTimer) {
+    clearInterval(take.tailTimer);
+    take.tailTimer = undefined;
+  }
+}
+
+/** Ship PCM written since the last poll. Never throws into the recorder. */
+function pumpTail(take: Take): void {
+  let buf: Buffer;
+  try {
+    buf = fs.readFileSync(take.filePath);
+  } catch {
+    return;
+  }
+  const next = readNewPcm(buf, take.tail);
+  if (!next || next.pcm.length === 0) {
+    return;
+  }
+  emit(take, {
+    type: 'audioChunk',
+    pcm: next.pcm.toString('base64'),
+    sampleRate: next.sampleRate,
+  });
+}
+
 function discard(take: Take): void {
+  stopTail(take);
   takes.delete(take.id);
   fs.promises.unlink(take.filePath).catch(() => undefined);
 }
@@ -146,6 +180,7 @@ export function activate(context: vscode.ExtensionContext): void {
         backend: chosen.backend,
         filePath,
         eventCommand: args.eventCommand,
+        tail: createWavTail(),
       };
       takes.set(id, take);
       log(`take ${id}: backend=${chosen.backend} (${chosen.reason})`);
@@ -171,6 +206,16 @@ export function activate(context: vscode.ExtensionContext): void {
         // Surfaced as a rejected command → the remote host shows it in chat.
         throw new Error(msg);
       }
+      // MCI writes the WAV only when the take ends, so there is nothing to tail.
+      if (args.streamAudio && chosen.backend !== 'mci') {
+        take.tailTimer = setInterval(() => {
+          if (!takes.has(id)) {
+            stopTail(take);
+            return;
+          }
+          pumpTail(take);
+        }, 300);
+      }
       log(`take ${id}: recording → ${filePath}`);
       return { takeId: id, protocol: PROTOCOL, backend: chosen.backend };
     }),
@@ -180,6 +225,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!take) {
         return { error: `local companion has no take "${args.takeId ?? ''}" (already stopped?).` };
       }
+      stopTail(take);
       try {
         const wav = await take.recorder.stop();
         const buf = await fs.promises.readFile(wav);

@@ -23,10 +23,12 @@ import { RecorderStartOptions, VoiceRecorder } from './VoiceRecorder';
  *   remote →  acpLocalCapture.start / .stop / .cancel / .probe   (client)
  *   client →  acp.capture.localRecorderEvent                     (remote)
  *
- * `stop` returns the WAV as base64 (16 kHz mono 16-bit ≈ 32 KB/s, so a normal
- * take is a few hundred KB); it is written to the remote temp path the caller
- * asked for, and the existing STT path runs unchanged — capture is local,
- * transcription stays on the remote host.
+ * While the take is open the companion tails the WAV and pushes each new PCM
+ * slice as an `audioChunk` event (~32 KB/s, one event every 300ms). The host
+ * transcribes those slices immediately, so text shows up before the click
+ * that ends the take. `stop` still returns the finished WAV as base64 and
+ * writes it to the remote temp path. Capture is local, transcription stays
+ * on the remote host.
  */
 
 export const COMPANION_PROBE = 'acpLocalCapture.probe';
@@ -75,12 +77,15 @@ export interface CompanionStartArgs {
   recorderBackend: string;
   /** Command id in this host the companion must call with recorder events. */
   eventCommand: string;
+  /** Tail the client WAV and push PCM chunks while the take is open. */
+  streamAudio?: boolean;
 }
 
 export type CompanionEvent =
   | { takeId: string; type: 'audioFlowing'; elapsedMs: number }
   | { takeId: string; type: 'naturalExit' }
-  | { takeId: string; type: 'error'; message: string };
+  | { takeId: string; type: 'error'; message: string }
+  | { takeId: string; type: 'audioChunk'; pcm: string; sampleRate?: number };
 
 /** Is the companion installed and activated on the client side? */
 export async function companionAvailable(): Promise<boolean> {
@@ -183,6 +188,7 @@ export class CompanionRecorder implements VoiceRecorder {
       maxDurationSec: (opts?.maxDurationSec ?? 120) + 30,
       recorderBackend: vscode.workspace.getConfiguration('acp.voice').get<string>('windowsRecorder', 'auto'),
       eventCommand: COMPANION_EVENT_SINK,
+      streamAudio: Boolean(opts?.onPcmChunk),
     };
 
     let res: { takeId?: string; protocol?: number; backend?: string } | undefined;
@@ -223,6 +229,14 @@ export class CompanionRecorder implements VoiceRecorder {
           logError(`[voice] companion recorder error: ${evt.message}`);
           this.exited = true;
           opts?.onNaturalExit?.();
+          break;
+        case 'audioChunk':
+          if (typeof evt.pcm === 'string' && evt.pcm.length > 0) {
+            const pcm = Buffer.from(evt.pcm, 'base64');
+            if (pcm.length >= 2) {
+              opts?.onPcmChunk?.(pcm, typeof evt.sampleRate === 'number' ? evt.sampleRate : 16000);
+            }
+          }
           break;
       }
     });

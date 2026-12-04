@@ -158,6 +158,22 @@ suite('CompanionRecorder (remote-SSH local mic bridge)', () => {
 
     assert.deepStrictEqual(flowing, [1800]);
     assert.strictEqual(natural, 1);
+
+    const chunks: Buffer[] = [];
+    const rec2 = new CompanionRecorder();
+    vscode.commands.registerCommand('acpLocalCapture.start', async () => ({ takeId: 'take-chunk' }));
+    await rec2.start(path.join(tmp, 'chunk.wav'), undefined, {
+      onPcmChunk: (pcm) => chunks.push(pcm),
+    });
+    const pcm = Buffer.from([1, 0, 2, 0]);
+    await vscode.commands.executeCommand(COMPANION_EVENT_SINK, {
+      takeId: 'take-chunk',
+      type: 'audioChunk',
+      pcm: pcm.toString('base64'),
+      sampleRate: 16000,
+    });
+    assert.strictEqual(chunks.length, 1);
+    assert.deepStrictEqual(chunks[0], pcm);
     // Natural exit = the client recorder already stopped; stop() must not hang.
     assert.strictEqual(rec.isRecording, false);
   });

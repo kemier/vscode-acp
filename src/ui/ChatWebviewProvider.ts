@@ -865,7 +865,11 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
           type: 'voiceRecordingReady',
           elapsedMs: evt.elapsedMs,
           autoStop: evt.autoStop,
+          streaming: evt.streaming,
         });
+        break;
+      case 'partial':
+        this.postMessage({ type: 'voicePartial', text: evt.text });
         break;
       case 'transcript':
         this.postMessage({ type: 'voiceTranscript', text: evt.text, autoSend: evt.autoSend });
@@ -12403,7 +12407,11 @@ function handleSend() {
     // Entering 'recording' means the process spawned — samples may not be
     // flowing yet (BT profile switch / device open). 'ready' arrives via the
     // voiceRecordingReady message; only then is it safe to speak.
-    if (next === 'recording') micBtn.classList.remove('ready');
+    if (next === 'recording') {
+      micBtn.classList.remove('ready');
+      voicePartialRange = null;
+      voicePartialText = '';
+    }
     micBtn.textContent = next === 'recording' ? '⏺' : next === 'transcribing' ? '⏳' : '🎙';
     micBtn.title = next === 'recording'
       ? 'Starting recorder… wait for the red pulsing dot before speaking'
@@ -12455,6 +12463,54 @@ function handleSend() {
     screenBtn.addEventListener('click', function () {
       vscode.postMessage({ type: 'screenRecordToggle' });
     });
+  }
+  var voicePartialRange = null;
+  var voicePartialText = '';
+  function voiceNeedsLead(before) {
+    if (!before) return false;
+    var code = before.charCodeAt(before.length - 1);
+    return code !== 32 && code !== 9 && code !== 10 && code !== 13;
+  }
+  function writeVoiceSlice(text) {
+    var start;
+    var endSel;
+    var before;
+    var after;
+    var lead;
+    if (voicePartialRange && promptInput.value.slice(voicePartialRange.start, voicePartialRange.end) === voicePartialText) {
+      start = voicePartialRange.start;
+      before = promptInput.value.slice(0, start);
+      after = promptInput.value.slice(voicePartialRange.end);
+      lead = voicePartialText.charAt(0) === ' ' ? ' ' : (voiceNeedsLead(before) ? ' ' : '');
+    } else {
+      start = promptInput.selectionStart;
+      endSel = promptInput.selectionEnd;
+      if (typeof start !== 'number') start = promptInput.value.length;
+      if (typeof endSel !== 'number') endSel = start;
+      before = promptInput.value.slice(0, start);
+      after = promptInput.value.slice(endSel);
+      lead = voiceNeedsLead(before) ? ' ' : '';
+    }
+    var slice = lead + text;
+    promptInput.value = before + slice + after;
+    var caret = start + slice.length;
+    promptInput.selectionStart = caret;
+    promptInput.selectionEnd = caret;
+    voicePartialRange = { start: start, end: caret };
+    voicePartialText = slice;
+    promptInput.dispatchEvent(new Event('input', { bubbles: true }));
+    promptInput.focus();
+  }
+  function commitVoiceTranscript(text, autoSend) {
+    if (!text) return;
+    if (voicePartialRange) {
+      writeVoiceSlice(text);
+      voicePartialRange = null;
+      voicePartialText = '';
+      if (autoSend) handleSend();
+      return;
+    }
+    insertVoiceTranscript(text, autoSend);
   }
   function insertVoiceTranscript(text, autoSend) {
     if (!text) return;
@@ -22314,17 +22370,27 @@ function updateAttachButtonVisibility(promptCaps, modelImageSupport) {
           // Audio is actually flowing now — safe to speak.
           if (micBtn && voiceState === 'recording') {
             micBtn.classList.add('ready');
-            micBtn.title = msg.autoStop
-              ? 'Recording — speak now. Click to stop, or just stop talking (auto-stop on silence)'
-              : 'Recording — speak now. Click the mic again to stop and transcribe';
+            micBtn.title = msg.streaming
+              ? (msg.autoStop
+                ? 'Recording — text appears as you speak. Click to finish, or just stop talking'
+                : 'Recording — text appears as you speak. Click the mic again to finish')
+              : (msg.autoStop
+                ? 'Recording — speak now. Click to stop, or just stop talking (auto-stop on silence)'
+                : 'Recording — speak now. Click the mic again to stop and transcribe');
           }
           break;
 
+        case 'voicePartial':
+          if (typeof msg.text === 'string' && msg.text) writeVoiceSlice(msg.text);
+          break;
+
         case 'voiceTranscript':
-          insertVoiceTranscript(typeof msg.text === 'string' ? msg.text : '', msg.autoSend === true);
+          commitVoiceTranscript(typeof msg.text === 'string' ? msg.text : '', msg.autoSend === true);
           break;
 
         case 'voiceError':
+          voicePartialRange = null;
+          voicePartialText = '';
           setVoiceState('idle');
           // Transient, DOM-only notice: auto-dismisses after 5s and is cleared
           // when the next user/assistant message arrives. The old

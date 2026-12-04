@@ -2,6 +2,8 @@ import { spawn, execFile, ChildProcess } from 'child_process';
 import { promisify } from 'util';
 import * as fs from 'fs';
 import * as path from 'path';
+import { RecorderStartOptions } from './VoiceRecorder';
+import { createWavTail, readNewPcm, WavTail } from './WavTail';
 
 const execFileAsync = promisify(execFile);
 
@@ -233,6 +235,9 @@ export class AudioRecorder {
   /** True once the recorder process has exited (SIGINT or natural, e.g. silence auto-stop). */
   private exited = false;
   private onNaturalExit: (() => void) | null = null;
+  private onPcmChunk: ((pcm: Buffer, sampleRate: number) => void) | null = null;
+  private tail: WavTail = createWavTail();
+  private tailTimer: ReturnType<typeof setInterval> | null = null;
 
   get isRecording(): boolean {
     return this.proc !== null && !this.exited;
@@ -254,16 +259,7 @@ export class AudioRecorder {
    * to ~2s (A2DP→HFP profile switch + device open), which is exactly when
    * prefix words get lost; the UI uses this to tell the user when to speak.
    */
-  async start(
-    filePath: string,
-    configuredCommand?: string,
-    opts?: {
-      silenceAutoStopSec?: number;
-      silenceThresholdPct?: number;
-      onNaturalExit?: () => void;
-      onAudioFlowing?: (elapsedMs: number) => void;
-    },
-  ): Promise<void> {
+  async start(filePath: string, configuredCommand?: string, opts?: RecorderStartOptions): Promise<void> {
     if (this.proc) {
       throw new Error('Voice input: a recording is already in progress.');
     }
@@ -274,6 +270,8 @@ export class AudioRecorder {
     const args = buildRecorderArgs(cmd, filePath, opts?.silenceAutoStopSec ?? 0, opts?.silenceThresholdPct ?? 3);
     this.exited = false;
     this.onNaturalExit = opts?.onNaturalExit ?? null;
+    this.onPcmChunk = opts?.onPcmChunk ?? null;
+    this.tail = createWavTail();
 
     await new Promise<void>((resolve, reject) => {
       const proc = spawn(binary, args, { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -339,6 +337,42 @@ export class AudioRecorder {
       // Never leak the poller past 30s.
       setTimeout(() => clearInterval(poll), 30_000).unref();
     }
+
+    if (this.onPcmChunk && proc) {
+      this.tailTimer = setInterval(() => {
+        if (this.proc !== proc || this.exited) {
+          this.stopTailing();
+          return;
+        }
+        this.flushTail();
+      }, 300);
+    }
+  }
+
+  private stopTailing(): void {
+    if (this.tailTimer) {
+      clearInterval(this.tailTimer);
+      this.tailTimer = null;
+    }
+  }
+
+  /** Push any PCM written since the last poll. Safe before the header exists. */
+  private flushTail(): void {
+    const filePath = this.filePath;
+    const cb = this.onPcmChunk;
+    if (!filePath || !cb) {
+      return;
+    }
+    let buf: Buffer;
+    try {
+      buf = fs.readFileSync(filePath);
+    } catch {
+      return;
+    }
+    const next = readNewPcm(buf, this.tail);
+    if (next && next.pcm.length > 0) {
+      cb(next.pcm, next.sampleRate);
+    }
   }
 
   /**
@@ -349,10 +383,12 @@ export class AudioRecorder {
   async stop(): Promise<string> {
     const proc = this.proc;
     const filePath = this.filePath;
+    this.stopTailing();
     this.proc = null;
-    this.filePath = null;
-    this.onNaturalExit = null;
     if (!proc || !filePath) {
+      this.filePath = null;
+      this.onNaturalExit = null;
+      this.onPcmChunk = null;
       throw new Error('Voice input: no recording in progress.');
     }
 
@@ -384,6 +420,9 @@ export class AudioRecorder {
 
     const stat = fs.existsSync(filePath) ? fs.statSync(filePath) : null;
     if (!stat || stat.size <= 44) {
+      this.filePath = null;
+      this.onNaturalExit = null;
+      this.onPcmChunk = null;
       const micHint =
         process.platform === 'win32'
           ? 'Check Settings → Privacy & security → Microphone, that the default input device works, and that acp.voice.recordCommand uses `-t waveaudio default` (not `-d`). Or set acp.voice.windowsRecorder to "mci".'
@@ -393,8 +432,17 @@ export class AudioRecorder {
       throw new Error(`Voice input: recorder produced no audio. ${micHint}`);
     }
     if (process.platform === 'win32' && !repairWavHeader(filePath)) {
+      this.filePath = null;
+      this.onNaturalExit = null;
+      this.onPcmChunk = null;
       throw new Error('Voice input: recorder was killed before finalizing the WAV and the header is unrepairable.');
     }
+    // One last read after the header is finalized, so the live hypothesis
+    // includes the tail that the 300ms poll had not shipped yet.
+    this.flushTail();
+    this.filePath = null;
+    this.onNaturalExit = null;
+    this.onPcmChunk = null;
     return filePath;
   }
 
@@ -402,9 +450,11 @@ export class AudioRecorder {
   cancel(): void {
     const proc = this.proc;
     const filePath = this.filePath;
+    this.stopTailing();
     this.proc = null;
     this.filePath = null;
     this.onNaturalExit = null;
+    this.onPcmChunk = null;
     if (proc) {
       try {
         proc.kill('SIGKILL');

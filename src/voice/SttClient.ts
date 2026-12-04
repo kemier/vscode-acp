@@ -271,15 +271,20 @@ export function extractEmbeddedError(json: unknown): { message: string; code?: n
   return null;
 }
 
-/** One transcription attempt. Throws SttError; callers handle retries. */
+/**
+ * One transcription attempt. Throws SttError; callers handle retries.
+ * `allowEmpty` is for live partials: a quiet slice is not a failure, the next
+ * slice will carry the speech.
+ */
 async function postTranscription(
-  filePath: string,
+  audio: Buffer,
+  filename: string,
   cfg: SttConfig,
   timeoutMs: number,
+  allowEmpty = false,
 ): Promise<{ text: string; source: string }> {
-  const audio = await fs.promises.readFile(filePath);
   const form = new FormData();
-  form.append('file', new Blob([new Uint8Array(audio)], { type: 'audio/wav' }), path.basename(filePath));
+  form.append('file', new Blob([new Uint8Array(audio)], { type: 'audio/wav' }), filename);
   form.append('model', cfg.model || 'whisper-1');
   form.append('response_format', 'json');
   if (cfg.language.trim()) {
@@ -314,7 +319,7 @@ async function postTranscription(
       throw new SttError(`Voice input: STT backend error — ${embedded.message}`, embedded.code ?? undefined);
     }
     const text = typeof json?.text === 'string' ? json.text.trim() : '';
-    if (!text) {
+    if (!text && !allowEmpty) {
       throw new SttError('Voice input: STT returned an empty transcript (silence or unrecognized speech).');
     }
     return { text, source: describeSttSource(res.headers.get('x-stt-source')) };
@@ -330,6 +335,16 @@ async function postTranscription(
   } finally {
     clearTimeout(timeout);
   }
+}
+
+/**
+ * Transcribe one WAV buffer and return its text. Empty audio returns ''
+ * instead of throwing — live partials are allowed to be silence. No retry
+ * loop: a missed slice is superseded by the next one.
+ */
+export async function transcribeWavBytes(wav: Buffer, cfg: SttConfig, timeoutMs: number): Promise<string> {
+  const { text } = await postTranscription(wav, 'partial.wav', cfg, timeoutMs, true);
+  return text;
 }
 
 export async function transcribeAudio(filePath: string, cfg: SttConfig): Promise<string> {
@@ -352,7 +367,8 @@ export async function transcribeAudio(filePath: string, cfg: SttConfig): Promise
       throw new SttError(`Voice input: STT request timed out after ${cfg.timeoutMs}ms.`);
     }
     try {
-      const { text, source } = await postTranscription(filePath, cfg, remaining);
+      const audio = await fs.promises.readFile(filePath);
+      const { text, source } = await postTranscription(audio, path.basename(filePath), cfg, remaining);
       log(`[voice] transcribed by ${source}`);
       return text;
     } catch (err) {
