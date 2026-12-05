@@ -25,6 +25,15 @@ export interface RecorderStartOptions {
   /** Samples are actually arriving (BT profile switch finished) — safe to speak. */
   onAudioFlowing?: (elapsedMs: number) => void;
   /**
+   * No samples arrived within `audioStallTimeoutMs` (default 8 s). The recorder
+   * process is alive but the file has not grown past the WAV header — most
+   * commonly because macOS TCC blocked microphone access. Caller should surface
+   * a clear error and kill the process rather than waiting indefinitely.
+   */
+  onAudioStalled?: () => void;
+  /** Override the default 8 s stall detection window. */
+  audioStallTimeoutMs?: number;
+  /**
    * Newly captured 16-bit mono PCM, emitted while the take is still open.
    * The host forwards each slice to the STT server so text can appear before
    * the user clicks stop. MCI has no growing file, so it never fires this.

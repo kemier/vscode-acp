@@ -417,6 +417,31 @@ export class VoiceInputManager {
             streaming: settings.streamPartials && backend !== 'mci',
           });
         },
+        onAudioStalled: () => {
+          // Recorder process is alive but no audio samples have arrived after
+          // the stall window. On macOS this means TCC blocked mic access; on
+          // other platforms it means the device is unavailable or held by
+          // another process. Kill the process and surface a clear error so the
+          // user is not left staring at a spinning "starting…" indicator.
+          const micHint =
+            process.platform === 'darwin'
+              ? 'On macOS check System Settings → Privacy & Security → Microphone and enable Visual Studio Code.'
+              : process.platform === 'win32'
+                ? 'Check Settings → Privacy & security → Microphone and that the default input device works.'
+                : 'Check microphone permissions and that the default capture device works.';
+          log('[voice] audio stalled — no samples arriving; killing recorder');
+          try {
+            recorder.cancel();
+          } catch {
+            /* already gone */
+          }
+          this.fail(
+            new Error(
+              `Voice input: microphone not responding (${micHint})`,
+            ),
+            true,
+          );
+        },
       });
     } catch (err) {
       this.starting = false;

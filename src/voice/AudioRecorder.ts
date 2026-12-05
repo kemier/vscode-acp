@@ -315,9 +315,17 @@ export class AudioRecorder {
     // appearing) does NOT mean samples are arriving — BT profile switches and
     // slow USB device opens happen after the file is created.
     const proc = this.proc;
-    if (opts?.onAudioFlowing && proc) {
+    if ((opts?.onAudioFlowing || opts?.onAudioStalled) && proc) {
       const t0 = Date.now();
-      const cb = opts.onAudioFlowing;
+      const cbFlow = opts.onAudioFlowing;
+      const cbStall = opts.onAudioStalled;
+      // If no samples arrive within this window the device is almost certainly
+      // blocked (macOS TCC denies mic access to CLI subprocesses silently;
+      // the process hangs rather than erroring). Default 8 s — long enough for
+      // a slow BT A2DP→HFP switch, short enough to surface the problem before
+      // the user gives up.
+      const stallTimeoutMs = opts?.audioStallTimeoutMs ?? 8_000;
+      let stallFired = false;
       const poll = setInterval(() => {
         if (this.proc !== proc || this.exited) {
           clearInterval(poll);
@@ -331,7 +339,11 @@ export class AudioRecorder {
         }
         if (size > 44) {
           clearInterval(poll);
-          cb(Date.now() - t0);
+          cbFlow?.(Date.now() - t0);
+        } else if (cbStall && !stallFired && Date.now() - t0 >= stallTimeoutMs) {
+          stallFired = true;
+          clearInterval(poll);
+          cbStall();
         }
       }, 100);
       // Never leak the poller past 30s.

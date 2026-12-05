@@ -27,3 +27,4 @@ out/**
 .codex/**
 AGENTS.md
 *.vsix
+*.sqlite3
