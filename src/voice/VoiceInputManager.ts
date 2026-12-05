@@ -650,12 +650,26 @@ export class VoiceInputManager {
       log(`[voice] dictionary corrections applied: ${normalized.slice(0, 80)} → ${text.slice(0, 80)}`);
     }
     if (!opts?.skipCorrector && settings.corrector.enabled && text.trim()) {
+      // Time each half separately. A ~15 s gap between "STT round-trip" and
+      // "transcript" was indistinguishable between "memory file is slow to
+      // read" and "the LLM corrector is slow" until these existed; measuring
+      // beat guessing (the first guess — a remote endpoint — was wrong).
+      const t0 = Date.now();
       const memory = await this.getStore(settings.memoryFile).loadMemory();
+      const memMs = Date.now() - t0;
+      const t1 = Date.now();
       const res = await correctTranscript(text, memory, settings.corrector);
+      const corrMs = Date.now() - t1;
+      log(
+        `[voice] corrector: memory ${memMs}ms + llm ${corrMs}ms = ${memMs + corrMs}ms ` +
+          `(acted=${res.acted}, endpoint=${settings.corrector.endpoint})`,
+      );
       if (res.acted) {
         log(`[voice] corrector acted: ${text.slice(0, 80)} → ${res.text.slice(0, 80)}`);
       }
       text = res.text;
+    } else if (settings.corrector.enabled && !text.trim()) {
+      log('[voice] corrector skipped: empty transcript');
     }
     log(`[voice] transcript (${text.length} chars): ${text.slice(0, 120)}`);
     this.lastInsert = {
