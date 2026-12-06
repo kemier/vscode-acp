@@ -76,8 +76,9 @@ suite('AudioRecorder command resolution', () => {
       '/tmp/take.wav',
       2.5,
     );
-    // Leading gate is 0.1s: a longer gate ate soft speech onsets (BT headset).
-    assert.deepStrictEqual(args, ['-q', '/tmp/take.wav', 'silence', '1', '0.1', '3%', '1', '2.5', '3%']);
+    // above-periods=0: no leading trim (it held the whole take at low input
+    // levels); only the trailing stop remains. See AudioRecorder comment.
+    assert.deepStrictEqual(args, ['-q', '/tmp/take.wav', 'silence', '0', '1', '2.5', '3%']);
   });
 
   test('buildRecorderArgs honors a custom silence threshold', () => {
@@ -87,7 +88,7 @@ suite('AudioRecorder command resolution', () => {
       3.5,
       2,
     );
-    assert.deepStrictEqual(args, ['/tmp/take.wav', 'silence', '1', '0.1', '2%', '1', '3.5', '2%']);
+    assert.deepStrictEqual(args, ['/tmp/take.wav', 'silence', '0', '1', '3.5', '2%']);
   });
 
   test('buildRecorderArgs omits silence effect for non-SoX recorders', () => {

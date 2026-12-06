@@ -17,9 +17,10 @@ import {
 } from './SttClient';
 import { applyCorrections, textSimilarity, VoiceMemoryStore } from './VoiceMemory';
 import { correctTranscript, CorrectorConfig } from './CorrectorClient';
-import { analyzeWavFile, describeWav, judgeTake, parseWav } from './WavInfo';
-import { PARTIAL_MIN_BYTES, PARTIAL_TAIL_SLACK_BYTES, buildPcmWav, shouldStartPartial } from './WavTail';
+import { analyzeWavFile, describeWav, judgeTake } from './WavInfo';
+import { buildPcmWav, shouldStartPartial } from './WavTail';
 import { analyzeSpectrum, describeSpectrum, pcmToFloat } from './Spectrum';
+import { SilenceEndpointer } from './silenceEndpointer';
 import { log, logError } from '../utils/Logger';
 
 /**
@@ -34,10 +35,11 @@ import { log, logError } from '../utils/Logger';
  * The webview mic button mirrors the state via VoiceEvent messages.
  *
  * PCM is forwarded while the take is still open (companion chunks over the
- * command channel, or a tail of the local WAV). Each new ~2s slice is
- * transcribed and appended in the composer. On stop, only the audio past the
- * last shown slice is decoded; a take with no partial falls back to one
- * full-file request.
+ * command channel, or a tail of the local WAV). Every ~2 s of new audio
+ * triggers a rolling RE-DECODE of the whole take so far and the composer text
+ * is REPLACED with that decode (a display hypothesis, not a ledger — slice
+ * concatenation lost boundary words, 2026-12-06). On stop the finished file
+ * is decoded once more and that decode is the transcript.
  */
 
 export type VoiceState = 'idle' | 'recording' | 'transcribing';
@@ -67,6 +69,9 @@ interface VoiceSettings {
   maxDurationSec: number;
   silenceAutoStopSec: number;
   silenceThresholdPct: number;
+  /** Amplitude-based auto-stop on captured PCM (independent of the SoX effect). */
+  energyAutoStop: boolean;
+  autoStopSilenceSec: number;
   autoSend: boolean;
   keepFailedTakes: boolean;
   /** 'none' | 'failed' | 'all' — which takes are copied to the debug folder. */
@@ -90,6 +95,8 @@ function readSettings(): VoiceSettings {
     maxDurationSec: cfg.get<number>('maxDurationSec', 120),
     silenceAutoStopSec: cfg.get<number>('silenceAutoStopSec', 2.5),
     silenceThresholdPct: cfg.get<number>('silenceThresholdPct', 3),
+    energyAutoStop: cfg.get<boolean>('energyAutoStop', true),
+    autoStopSilenceSec: cfg.get<number>('autoStopSilenceSec', 2.5),
     autoSend: cfg.get<boolean>('autoSend', false),
     keepFailedTakes: cfg.get<boolean>('keepFailedTakes', false),
     keepTakes: cfg.get<string>('keepTakes', 'failed'),
@@ -124,6 +131,8 @@ export class VoiceInputManager {
   private hostBackend: 'mci' | 'binary' | null = null;
   /** True when the current/last take was captured by the client-side companion. */
   private usingCompanion = false;
+  /** Amplitude endpointing for the active take; null when energyAutoStop is off. */
+  private endpointer: SilenceEndpointer | null = null;
   /** Session that was active when recording started. */
   private boundSessionId: string | null = null;
   private maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
@@ -144,6 +153,13 @@ export class VoiceInputManager {
   private partialInFlight: Promise<void> | null = null;
   /** Stop is in progress: do not start another partial after the current one. */
   private closing = false;
+  /**
+   * Incremented every time a new recording starts. A stop path captures the
+   * generation at entry and drops its late final transcript (and refuses to
+   * clear boundSessionId) when the generation moved on — clicking the mic
+   * through the funnel must not clobber the next take.
+   */
+  private stopGeneration = 0;
   /** Confirmed window transcripts joined for the live composer preview. */
   private liveText = '';
 
@@ -156,10 +172,14 @@ export class VoiceInputManager {
     return this.state;
   }
 
-  /** Mic button handler: idle → start, recording → stop+transcribe, transcribing → ignore. */
+  /** Mic button handler: idle → start, recording → stop+transcribe, transcribing → click-through. */
   async toggle(): Promise<void> {
     if (this.state === 'transcribing') {
-      return; // A take is being transcribed; the next click starts a new one after it lands.
+      // Click-through: start the next take immediately instead of swallowing
+      // the click. The in-flight final transcript is dropped when it lands
+      // (stopGeneration), because its text was already visible as live
+      // partials and a late insert would clobber the new take's composer.
+      log('[voice] mic click during transcribing — starting next take');
     }
     if (this.starting) {
       // The backend has not confirmed the device yet. Ignoring the click is the
@@ -216,14 +236,21 @@ export class VoiceInputManager {
     this.liveText = '';
     this.partialInFlight = null;
     this.streamPartials = false;
+    this.endpointer = null;
   }
 
   private onPcmChunk(pcm: Buffer, sampleRate: number): void {
-    if (!this.streamPartials || this.closing || this.state !== 'recording' || pcm.length < 2) {
+    if (this.closing || this.state !== 'recording' || pcm.length < 2) {
       return;
     }
     if (sampleRate > 0) {
       this.sampleRate = sampleRate;
+    }
+    // Endpointing runs independently of partials: the PCM tail is forwarded
+    // whenever either feature is on (see recorder.start wiring below).
+    this.endpointer?.feed(pcm);
+    if (!this.streamPartials) {
+      return;
     }
     this.pcmChunks.push(pcm);
     this.pcmLen += pcm.length;
@@ -251,22 +278,36 @@ export class VoiceInputManager {
   }
 
   /**
-   * Transcribe only the audio that arrived since the last partial. One request
-   * at a time; the server decodes a single file and a second call would queue
-   * behind it.
+   * Re-decode the WHOLE take so far and REPLACE the live text with it.
+   *
+   * The old design decoded each ~2 s window on its own and appended the
+   * result, so words straddling a window boundary lost their leading chars
+   * and short fragments amplified language hallucinations (ko/ru into zh,
+   * observed 2026-12-06). Re-decoding from zero removes both: no boundary,
+   * no concatenation. The composer text is a display hypothesis, not a
+   * ledger — replacing it is correct. Cost: on long takes a decode can
+   * approach the ~2 s cadence; the in-flight guard then skips a cycle. The
+   * final transcript never comes from here — stop() always decodes the
+   * finished file once.
    */
   private maybePartial(): void {
     if (this.closing || this.state !== 'recording') {
+      return;
+    }
+    // Gate partials on detected speech: a pre-speech slice is mostly silence,
+    // and whisper zh turns near-silent audio into "字幕:"-style hallucinations
+    // that flash in the composer until the next re-decode replaces them.
+    if (this.endpointer && !this.endpointer.hasSpeech()) {
       return;
     }
     if (!shouldStartPartial(this.pcmLen, this.submittedLen, this.partialInFlight !== null)) {
       return;
     }
     const epoch = this.partialEpoch;
-    const start = this.submittedLen;
-    // Cap the slice so a backlog stays one short decode instead of the whole take.
-    const end = Math.min(this.pcmLen, start + PARTIAL_MIN_BYTES * 2);
-    const snapshot = this.slicePcm(start, end);
+    // Whole take so far; submittedLen tracks what the last decode covered so
+    // the cadence gate still waits for ~2 s of NEW audio between decodes.
+    const end = this.pcmLen;
+    const snapshot = this.slicePcm(0, end);
     this.submittedLen = end;
     const settings = readSettings();
     const wav = buildPcmWav(snapshot, this.sampleRate);
@@ -291,8 +332,8 @@ export class VoiceInputManager {
         if (!clean) {
           return;
         }
-        this.liveText = normalizeTranscriptWhitespace(this.liveText ? `${this.liveText}\n${clean}` : clean);
-        this.liveText = applyCorrections(this.liveText, settings.corrections);
+        // Replace, never append: this decode covers the whole take.
+        this.liveText = applyCorrections(clean, settings.corrections);
         this.confirmedLen = end;
         log(`[voice] partial ${Date.now() - t0}ms, ${snapshot.length} bytes: ${this.liveText.slice(0, 80)}`);
         this.onEvent({ type: 'partial', text: this.liveText });
@@ -375,8 +416,20 @@ export class VoiceInputManager {
     }
 
     this.boundSessionId = this.getActiveSessionId() ?? null;
+    this.stopGeneration++;
     this.resetStream();
     this.streamPartials = settings.streamPartials;
+    if (settings.energyAutoStop && settings.autoStopSilenceSec > 0) {
+      this.endpointer = new SilenceEndpointer({
+        silenceSec: settings.autoStopSilenceSec,
+        onEnd: () => {
+          if (this.state === 'recording' && !this.closing) {
+            log('[voice] energy auto-stop: sustained silence — ending take');
+            void this.stopAndTranscribe();
+          }
+        },
+      });
+    }
     const takeId = ++this.takeSeq;
     const dir = path.join(os.tmpdir(), 'vscode-acp-audio');
     const filePath = path.join(dir, `take-${Date.now()}-${takeId}.wav`);
@@ -400,7 +453,10 @@ export class VoiceInputManager {
         silenceAutoStopSec: settings.silenceAutoStopSec,
         silenceThresholdPct: settings.silenceThresholdPct,
         maxDurationSec: settings.maxDurationSec,
-        onPcmChunk: settings.streamPartials ? (pcm, sampleRate) => this.onPcmChunk(pcm, sampleRate) : undefined,
+        onPcmChunk:
+          settings.streamPartials || settings.energyAutoStop
+            ? (pcm, sampleRate) => this.onPcmChunk(pcm, sampleRate)
+            : undefined,
         onNaturalExit: () => {
           // SoX silence endpointing: user stopped talking → transcribe
           // without waiting for a second mic click.
@@ -543,21 +599,24 @@ export class VoiceInputManager {
       log(`[voice] could not analyse take: ${String(err)}`);
     }
 
-    if (this.liveText) {
-      this.setState('transcribing');
-      await this.appendUnconfirmedTail(filePath, settings);
-      await this.deliverTranscript(this.liveText, settings, { skipCorrector: true });
-      this.boundSessionId = null;
-      fs.promises.unlink(filePath).catch(() => undefined);
-      return;
-    }
-
+    // The live text is a display hypothesis only. The transcript is always one
+    // full decode of the finished file: slice-append concatenation lost
+    // boundary words (2026-12-06), and the tail of a finished take is mostly
+    // the silence that ended it.
     this.setState('transcribing');
     log(`[voice] transcribing ${filePath} via ${settings.stt.endpoint}`);
     const sttStart = Date.now();
+    const gen = this.stopGeneration;
     try {
       const rawText = await transcribeAudio(filePath, settings.stt);
       log(`[voice] STT round-trip ${Date.now() - sttStart}ms`);
+      // A click-through (new take started while this final decode ran) makes
+      // this transcript stale: its text was already visible as live partials
+      // and inserting it now would clobber the new take's composer.
+      if (gen !== this.stopGeneration) {
+        log('[voice] dropping stale final transcript — a new take started');
+        return;
+      }
       // A transcript that is wrong but non-empty can only be diagnosed from the
       // audio, so 'all' keeps successful takes next to their transcript.
       if (settings.keepTakes === 'all') {
@@ -585,56 +644,11 @@ export class VoiceInputManager {
       this.keepFailedTake(filePath, settings.keepTakes !== 'none');
       this.fail(enriched);
     } finally {
-      this.boundSessionId = null;
+      // Never clear the binding of a take that started after this stop.
+      if (gen === this.stopGeneration) {
+        this.boundSessionId = null;
+      }
       fs.promises.unlink(filePath).catch(() => undefined);
-    }
-  }
-
-  /**
-   * Decode only the PCM past the last window already shown. A finished take's
-   * tail is mostly the silence that triggered auto-stop; that part is cut so
-   * it does not become another full-length request.
-   */
-  private async appendUnconfirmedTail(filePath: string, settings: VoiceSettings): Promise<void> {
-    let pcm: Buffer;
-    let sampleRate: number;
-    try {
-      const bytes = fs.readFileSync(filePath);
-      const info = parseWav(bytes);
-      if (info.bitsPerSample !== 16 || info.channels !== 1 || info.dataOffset < 0) {
-        return;
-      }
-      const start = Math.min(this.confirmedLen, info.dataBytes);
-      pcm = trimTrailingSilence(
-        bytes.subarray(info.dataOffset + start, info.dataOffset + info.dataBytes),
-        info.sampleRate,
-      );
-      sampleRate = info.sampleRate;
-    } catch (err) {
-      log(`[voice] tail not read: ${String(err)}`);
-      return;
-    }
-    if (pcm.length < PARTIAL_TAIL_SLACK_BYTES) {
-      log(`[voice] keeping streamed text, tail ${pcm.length} bytes left unsent`);
-      return;
-    }
-    const t0 = Date.now();
-    try {
-      // Same budget as the partial above. The tail is bounded by
-      // PARTIAL_TAIL_SLACK_BYTES (0.35 s of audio), so ~1.1 s of fixed overhead
-      // covers it with room to spare; 20 s here only delayed failure reporting.
-      const text = await transcribeWavBytes(buildPcmWav(pcm, sampleRate), settings.stt, 6000);
-      const clean = normalizeTranscriptWhitespace(text);
-      if (!clean) {
-        log(`[voice] tail ${Date.now() - t0}ms empty, keeping streamed text`);
-        return;
-      }
-      this.liveText = normalizeTranscriptWhitespace(`${this.liveText}\n${clean}`);
-      this.liveText = applyCorrections(this.liveText, settings.corrections);
-      log(`[voice] tail ${Date.now() - t0}ms, ${pcm.length} bytes: ${this.liveText.slice(0, 80)}`);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      log(`[voice] tail skipped: ${message.slice(0, 160)}`);
     }
   }
 
@@ -643,15 +657,8 @@ export class VoiceInputManager {
    * dictionary first, then the restraint-biased LLM corrector reading
    * memory.md, then insert into the composer. Shared by the normal path and
    * the retry command so both apply identical corrections.
-   *
-   * A take that already streamed skips the corrector: that call rewrites the
-   * whole sentence and holds the composer until it returns.
    */
-  private async deliverTranscript(
-    rawText: string,
-    settings: VoiceSettings,
-    opts?: { skipCorrector?: boolean },
-  ): Promise<void> {
+  private async deliverTranscript(rawText: string, settings: VoiceSettings): Promise<void> {
     // Whisper often inserts `\n` / blank lines at pause boundaries; collapse
     // those before dictionary/corrector so the composer stays one flow.
     const normalized = normalizeTranscriptWhitespace(rawText);
@@ -662,7 +669,7 @@ export class VoiceInputManager {
     if (text !== normalized) {
       log(`[voice] dictionary corrections applied: ${normalized.slice(0, 80)} → ${text.slice(0, 80)}`);
     }
-    if (!opts?.skipCorrector && settings.corrector.enabled && text.trim()) {
+    if (settings.corrector.enabled && text.trim()) {
       // Time each half separately. A ~15 s gap between "STT round-trip" and
       // "transcript" was indistinguishable between "memory file is slow to
       // read" and "the LLM corrector is slow" until these existed; measuring
@@ -853,21 +860,4 @@ export class VoiceInputManager {
   dispose(): void {
     this.cancel();
   }
-}
-
-/** Drop the quiet samples SoX keeps after speech stops. 16-bit mono. */
-function trimTrailingSilence(pcm: Buffer, sampleRate: number): Buffer {
-  const threshold = 32768 * 0.03;
-  const end = pcm.length - (pcm.length % 2);
-  let lastLoud = 0;
-  for (let i = 0; i + 1 < end; i += 2) {
-    if (Math.abs(pcm.readInt16LE(i)) >= threshold) {
-      lastLoud = i + 2;
-    }
-  }
-  const cut = Math.min(end, lastLoud + Math.floor(sampleRate * 0.2) * 2);
-  if (cut < 2) {
-    return Buffer.alloc(0);
-  }
-  return Buffer.from(pcm.subarray(0, cut));
 }

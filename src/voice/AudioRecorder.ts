@@ -171,7 +171,15 @@ export function buildRecorderArgs(
   const base = path.basename(cmd.command).toLowerCase();
   if (silenceAutoStopSec > 0 && (base === 'rec' || base === 'sox' || base === 'sox.exe')) {
     const thr = `${silenceThresholdPct}%`;
-    args.push('silence', '1', '0.1', thr, '1', String(silenceAutoStopSec), thr);
+    // above-periods=0: NO leading trim. The old leading gate (`silence 1 0.1 thr …`)
+    // trims until it sees non-silence, so at input levels below the threshold
+    // (measured -42 dBFS peak / -58 dB RMS on this fleet) it never releases and
+    // rec writes a bare 44-byte header forever — the "microphone not responding"
+    // stall with no red dot. above=0 keeps the whole take from sample zero and
+    // uses only the trailing stop: rec ends naturally after `silenceAutoStopSec`
+    // of silence, which the manager turns into a transcription without a second
+    // click. Verified against the SoX man page + live rec runs 2026-12-06.
+    args.push('silence', '0', '1', String(silenceAutoStopSec), thr);
   }
   return args;
 }

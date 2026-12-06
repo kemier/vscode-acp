@@ -571,6 +571,17 @@
           "maximum": 50,
           "description": "Silence gate threshold as percent of full scale (SoX rec only). Lower it for quiet mics (e.g. Bluetooth headsets in HFP mode) if speech gets cut off; raise it if background noise delays auto-stop."
         },
+        "acp.voice.energyAutoStop": {
+          "type": "boolean",
+          "default": true,
+          "description": "Amplitude-based auto-stop: end the take after sustained silence measured against a running noise-floor estimate of the captured PCM (relative margins, so it works on quiet mics too). Independent of the SoX silence effect (acp.voice.silenceAutoStopSec, which misbehaves on low-level mics) and of server-side VAD. Only arms after speech is heard, so a silent take never auto-stops empty."
+        },
+        "acp.voice.autoStopSilenceSec": {
+          "type": "number",
+          "default": 2.5,
+          "minimum": 0,
+          "description": "Seconds of sustained near-floor audio that end the take under energyAutoStop. 0 disables."
+        },
         "acp.voice.streamPartials": {
           "type": "boolean",
           "default": true,
