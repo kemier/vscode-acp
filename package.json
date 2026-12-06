@@ -636,6 +636,13 @@
           "minimum": 1000,
           "description": "Corrector request timeout. On timeout the raw transcript is used."
         },
+        "acp.voice.corrector.minConfidence": {
+          "type": "number",
+          "default": 0.8,
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Confidence gate for selective correction (Naderi Interspeech 2024): skip the LLM corrector when the dictionary made no change AND every segment decoded with mean word confidence >= this. Lower = correct more often; 0 = never skip on confidence."
+        },
         "acp.voice.memoryFile": {
           "type": "string",
           "default": "",

@@ -282,11 +282,11 @@ async function postTranscription(
   cfg: SttConfig,
   timeoutMs: number,
   allowEmpty = false,
-): Promise<{ text: string; source: string }> {
+): Promise<{ text: string; source: string; minConf?: number }> {
   const form = new FormData();
   form.append('file', new Blob([new Uint8Array(audio)], { type: 'audio/wav' }), filename);
   form.append('model', cfg.model || 'whisper-1');
-  form.append('response_format', 'json');
+  form.append('response_format', 'verbose_json');
   if (cfg.language.trim()) {
     form.append('language', cfg.language.trim());
   }
@@ -322,7 +322,17 @@ async function postTranscription(
     if (!text && !allowEmpty) {
       throw new SttError('Voice input: STT returned an empty transcript (silence or unrecognized speech).');
     }
-    return { text, source: describeSttSource(res.headers.get('x-stt-source')) };
+    // verbose_json carries per-segment confidence (mean word probability —
+    // segment-level confidence is a real value here, unlike whisper.cpp's
+    // replicated segment stats); the corrector gate uses the minimum.
+    const segs = Array.isArray((json as { segments?: unknown }).segments)
+      ? (json as { segments: Array<{ confidence?: unknown }> }).segments
+      : [];
+    const confs = segs
+      .map((s) => s.confidence)
+      .filter((c): c is number => typeof c === 'number');
+    const minConf = confs.length > 0 ? Math.min(...confs) : undefined;
+    return { text, source: describeSttSource(res.headers.get('x-stt-source')), minConf };
   } catch (err) {
     if (err instanceof SttError) {
       throw err;
@@ -348,6 +358,19 @@ export async function transcribeWavBytes(wav: Buffer, cfg: SttConfig, timeoutMs:
 }
 
 export async function transcribeAudio(filePath: string, cfg: SttConfig): Promise<string> {
+  const { text } = await transcribeAudioWithConf(filePath, cfg);
+  return text;
+}
+
+/**
+ * Like transcribeAudio but also returns the minimum per-segment confidence, so
+ * callers can gate downstream work (corrector skip: confidence-gated selective
+ * correction, Naderi Interspeech 2024 style).
+ */
+export async function transcribeAudioWithConf(
+  filePath: string,
+  cfg: SttConfig,
+): Promise<{ text: string; minConf?: number }> {
   if (!cfg.endpoint.trim()) {
     throw new SttError(
       'Voice input: acp.voice.stt.endpoint is not configured. Start a local STT server ' +
@@ -368,9 +391,14 @@ export async function transcribeAudio(filePath: string, cfg: SttConfig): Promise
     }
     try {
       const audio = await fs.promises.readFile(filePath);
-      const { text, source } = await postTranscription(audio, path.basename(filePath), cfg, remaining);
+      const { text, source, minConf } = await postTranscription(
+        audio,
+        path.basename(filePath),
+        cfg,
+        remaining,
+      );
       log(`[voice] transcribed by ${source}`);
-      return text;
+      return { text, minConf };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const delay = delays[Math.min(attempt, delays.length - 1)];

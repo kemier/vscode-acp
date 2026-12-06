@@ -1128,6 +1128,7 @@ export function activate(context: vscode.ExtensionContext): void {
       model: cfg.get<string>('corrector.model', 'qwen2.5:7b'),
       apiKey: cfg.get<string>('corrector.apiKey', ''),
       timeoutMs: cfg.get<number>('corrector.timeoutMs', 15000),
+      minConfidence: cfg.get<number>('corrector.minConfidence', 0.8),
     };
     const store = new VoiceMemoryStore(cfg.get<string>('memoryFile', ''));
     const feedback = await store.readFeedback();

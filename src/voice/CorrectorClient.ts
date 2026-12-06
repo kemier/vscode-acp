@@ -18,6 +18,12 @@ export interface CorrectorConfig {
   model: string;
   apiKey: string;
   timeoutMs: number;
+  /**
+   * Minimum segment confidence at or above which the LLM corrector is skipped
+   * (confidence-gated selective correction, Naderi Interspeech 2024).
+   * Lower = correct more often.
+   */
+  minConfidence: number;
 }
 
 export interface CorrectionResult {

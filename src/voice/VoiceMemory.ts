@@ -90,6 +90,23 @@ export function applyCorrections(text: string, corrections: Record<string, strin
   return out;
 }
 
+/**
+ * Confidence-gated selective correction (Naderi et al., Interspeech 2024;
+ * arXiv 2310.11532): skip the LLM corrector when the transcript shows no sign
+ * of trouble — dictionary was a no-op AND every segment decoded with
+ * confidence >= threshold. Memory rules target mis-transcriptions, and
+ * mis-transcriptions are low-confidence by definition, so a confident +
+ * dict-clean take does not need the LLM pass. When confidence is unknown
+ * (older gateway), never skip — the fail-open contract stands.
+ */
+export function shouldSkipCorrector(opts: {
+  dictChanged: boolean;
+  minConf?: number;
+  minConfidence: number;
+}): boolean {
+  return !opts.dictChanged && opts.minConf !== undefined && opts.minConf >= opts.minConfidence;
+}
+
 /** Seed memory written on first use — restraint-first, per the paper. */
 export const DEFAULT_MEMORY = `# Voice Memory — vscode-acp dictation corrector
 

@@ -9,13 +9,14 @@ import { VoiceRecorder } from './VoiceRecorder';
 import { COMPANION_INSTALL_HINT, CompanionRecorder, companionAvailable } from './CompanionRecorder';
 import {
   transcribeAudio,
+  transcribeAudioWithConf,
   transcribeWavBytes,
   warmupStt,
   SttConfig,
   SttError,
   normalizeTranscriptWhitespace,
 } from './SttClient';
-import { applyCorrections, textSimilarity, VoiceMemoryStore } from './VoiceMemory';
+import { applyCorrections, shouldSkipCorrector, textSimilarity, VoiceMemoryStore } from './VoiceMemory';
 import { correctTranscript, CorrectorConfig } from './CorrectorClient';
 import { analyzeWavFile, describeWav, judgeTake } from './WavInfo';
 import { buildPcmWav, shouldStartPartial } from './WavTail';
@@ -117,6 +118,7 @@ function readSettings(): VoiceSettings {
       model: cfg.get<string>('corrector.model', 'qwen2.5:7b'),
       apiKey: cfg.get<string>('corrector.apiKey', ''),
       timeoutMs: cfg.get<number>('corrector.timeoutMs', 15000),
+      minConfidence: cfg.get<number>('corrector.minConfidence', 0.8),
     },
     memoryFile: cfg.get<string>('memoryFile', ''),
   };
@@ -608,7 +610,7 @@ export class VoiceInputManager {
     const sttStart = Date.now();
     const gen = this.stopGeneration;
     try {
-      const rawText = await transcribeAudio(filePath, settings.stt);
+      const { text: rawText, minConf } = await transcribeAudioWithConf(filePath, settings.stt);
       log(`[voice] STT round-trip ${Date.now() - sttStart}ms`);
       // A click-through (new take started while this final decode ran) makes
       // this transcript stale: its text was already visible as live partials
@@ -622,7 +624,7 @@ export class VoiceInputManager {
       if (settings.keepTakes === 'all') {
         this.keepFailedTake(filePath, true, rawText);
       }
-      await this.deliverTranscript(rawText, settings, gen);
+      await this.deliverTranscript(rawText, settings, gen, minConf);
     } catch (err) {
       // The audio passed the level check, so an empty transcript here points at
       // the model/language rather than the microphone — say so, with numbers.
@@ -658,36 +660,54 @@ export class VoiceInputManager {
    * memory.md, then insert into the composer. Shared by the normal path and
    * the retry command so both apply identical corrections.
    */
-  private async deliverTranscript(rawText: string, settings: VoiceSettings, gen?: number): Promise<void> {
+  private async deliverTranscript(
+    rawText: string,
+    settings: VoiceSettings,
+    gen?: number,
+    minConf?: number,
+  ): Promise<void> {
     // Whisper often inserts `\n` / blank lines at pause boundaries; collapse
     // those before dictionary/corrector so the composer stays one flow.
     const normalized = normalizeTranscriptWhitespace(rawText);
     let text = applyCorrections(normalized, settings.corrections);
+    const dictChanged = text !== normalized;
     if (normalized !== rawText) {
       log(`[voice] whitespace normalized: ${rawText.slice(0, 80).replace(/\n/g, '\\n')} → ${normalized.slice(0, 80)}`);
     }
-    if (text !== normalized) {
+    if (dictChanged) {
       log(`[voice] dictionary corrections applied: ${normalized.slice(0, 80)} → ${text.slice(0, 80)}`);
     }
     if (settings.corrector.enabled && text.trim()) {
-      // Time each half separately. A ~15 s gap between "STT round-trip" and
-      // "transcript" was indistinguishable between "memory file is slow to
-      // read" and "the LLM corrector is slow" until these existed; measuring
-      // beat guessing (the first guess — a remote endpoint — was wrong).
-      const t0 = Date.now();
-      const memory = await this.getStore(settings.memoryFile).loadMemory();
-      const memMs = Date.now() - t0;
-      const t1 = Date.now();
-      const res = await correctTranscript(text, memory, settings.corrector);
-      const corrMs = Date.now() - t1;
-      log(
-        `[voice] corrector: memory ${memMs}ms + llm ${corrMs}ms = ${memMs + corrMs}ms ` +
-          `(acted=${res.acted}, endpoint=${settings.corrector.endpoint})`,
-      );
-      if (res.acted) {
-        log(`[voice] corrector acted: ${text.slice(0, 80)} → ${res.text.slice(0, 80)}`);
+      // Confidence-gated selective correction (Naderi et al., Interspeech 2024;
+      // arXiv 2310.11532): run the LLM corrector only when the transcript looks
+      // suspect — low segment confidence or a dictionary hit. Memory rules fire
+      // on mis-transcriptions, and mis-transcriptions are low-confidence by
+      // definition, so a confident + dict-clean take skips the 7B round-trip.
+      if (shouldSkipCorrector({ dictChanged, minConf, minConfidence: settings.corrector.minConfidence })) {
+        log(
+          `[voice] corrector skipped: minConf=${minConf === undefined ? 'n/a' : minConf.toFixed(2)} ` +
+            `>= ${settings.corrector.minConfidence}, dict no-op`,
+        );
+      } else {
+        // Time each half separately. A ~15 s gap between "STT round-trip" and
+        // "transcript" was indistinguishable between "memory file is slow to
+        // read" and "the LLM corrector is slow" until these existed; measuring
+        // beat guessing (the first guess — a remote endpoint — was wrong).
+        const t0 = Date.now();
+        const memory = await this.getStore(settings.memoryFile).loadMemory();
+        const memMs = Date.now() - t0;
+        const t1 = Date.now();
+        const res = await correctTranscript(text, memory, settings.corrector);
+        const corrMs = Date.now() - t1;
+        log(
+          `[voice] corrector: memory ${memMs}ms + llm ${corrMs}ms = ${memMs + corrMs}ms ` +
+            `(acted=${res.acted}, endpoint=${settings.corrector.endpoint})`,
+        );
+        if (res.acted) {
+          log(`[voice] corrector acted: ${text.slice(0, 80)} → ${res.text.slice(0, 80)}`);
+        }
+        text = res.text;
       }
-      text = res.text;
     } else if (settings.corrector.enabled && !text.trim()) {
       log('[voice] corrector skipped: empty transcript');
     }
