@@ -2309,6 +2309,16 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
     // before the prompt hits the agent. ACP has no video ContentBlock.
     // Skip for slash commands — those are agent side-channels, not multimodal turns.
     let imagesForPrompt = images ? [...images] : undefined;
+    if (this.screenRecord.pendingVideo && !includeVideo) {
+      // Silent-degradation guard (observed 2026-12-06): a recorded take sits
+      // pending while a send goes out without it, and the model answers from
+      // text only with no hint. Surface it instead.
+      this.postMessage({
+        type: 'screenRecordError',
+        message:
+          'Screen recording exists but was not attached to this message — the model will only see text. Resend with the video chip, or the next video send will consume the pending take.',
+      });
+    }
     if (includeVideo && this.screenRecord.pendingVideo && !text.trimStart().startsWith('/')) {
       try {
         const caps = this.sessionManager.getPromptCapabilities(activeId);

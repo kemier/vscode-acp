@@ -38,7 +38,12 @@ export class VisionError extends Error {
 
 export function readVisionConfigFromWorkspace(get: (key: string, def: any) => any): VisionConfig {
   return {
-    endpoint: String(get('endpoint', 'https://api.stepfun.com/v1') || ''),
+    // 2026-12-06: default EMPTY. A non-empty default (StepFun) made the
+    // remote-vision branch always win, and without an API key it 401'd and
+    // aborted every video send — the image-frames path (which works with any
+    // image-capable agent, e.g. strata) was unreachable. Remote vision is now
+    // opt-in by configuration.
+    endpoint: String(get('endpoint', '') || ''),
     apiKey: String(get('apiKey', '') || ''),
     model: String(get('model', 'step-5-preview') || 'step-5-preview'),
     provider: (get('provider', 'openai-compat') as VisionConfig['provider']) || 'openai-compat',
