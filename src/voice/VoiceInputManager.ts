@@ -273,7 +273,17 @@ export class VoiceInputManager {
     this.partialInFlight = (async () => {
       const t0 = Date.now();
       try {
-        const text = await transcribeWavBytes(wav, settings.stt, 20000);
+        // Sized against measured partial latency, not against the worst case
+        // anyone imagined. Real speech through the gateway (small + MPS, 2026-12-06):
+        //
+        //     2s → 1.17s   4s → 1.10s   6s → 1.32s   8s → 1.43s   10s → 1.53s
+        //
+        // ~1.1 s is fixed overhead and only ~0.04 s accrues per extra second, so
+        // 6 s leaves ~4x headroom over the worst observed slice. This used to be
+        // 20000 ms, which was set when a 2 s partial really did take 15.9 s on
+        // cpu/large-v3; against today's numbers that let a wedged gateway stall
+        // the composer for 20 s before surfacing anything.
+        const text = await transcribeWavBytes(wav, settings.stt, 6000);
         if (epoch !== this.partialEpoch || this.state !== 'recording') {
           return;
         }
@@ -610,7 +620,10 @@ export class VoiceInputManager {
     }
     const t0 = Date.now();
     try {
-      const text = await transcribeWavBytes(buildPcmWav(pcm, sampleRate), settings.stt, 20000);
+      // Same budget as the partial above. The tail is bounded by
+      // PARTIAL_TAIL_SLACK_BYTES (0.35 s of audio), so ~1.1 s of fixed overhead
+      // covers it with room to spare; 20 s here only delayed failure reporting.
+      const text = await transcribeWavBytes(buildPcmWav(pcm, sampleRate), settings.stt, 6000);
       const clean = normalizeTranscriptWhitespace(text);
       if (!clean) {
         log(`[voice] tail ${Date.now() - t0}ms empty, keeping streamed text`);
