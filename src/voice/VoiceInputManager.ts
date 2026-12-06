@@ -622,7 +622,7 @@ export class VoiceInputManager {
       if (settings.keepTakes === 'all') {
         this.keepFailedTake(filePath, true, rawText);
       }
-      await this.deliverTranscript(rawText, settings);
+      await this.deliverTranscript(rawText, settings, gen);
     } catch (err) {
       // The audio passed the level check, so an empty transcript here points at
       // the model/language rather than the microphone — say so, with numbers.
@@ -658,7 +658,7 @@ export class VoiceInputManager {
    * memory.md, then insert into the composer. Shared by the normal path and
    * the retry command so both apply identical corrections.
    */
-  private async deliverTranscript(rawText: string, settings: VoiceSettings): Promise<void> {
+  private async deliverTranscript(rawText: string, settings: VoiceSettings, gen?: number): Promise<void> {
     // Whisper often inserts `\n` / blank lines at pause boundaries; collapse
     // those before dictionary/corrector so the composer stays one flow.
     const normalized = normalizeTranscriptWhitespace(rawText);
@@ -692,6 +692,11 @@ export class VoiceInputManager {
       log('[voice] corrector skipped: empty transcript');
     }
     log(`[voice] transcript (${text.length} chars): ${text.slice(0, 120)}`);
+    if (gen !== undefined && gen !== this.stopGeneration) {
+      log('[voice] dropping transcript — send happened while correcting');
+      this.setState('idle');
+      return;
+    }
     this.lastInsert = {
       stt: rawText,
       inserted: text,
@@ -759,6 +764,24 @@ export class VoiceInputManager {
     } finally {
       this.boundSessionId = null;
     }
+  }
+
+  /**
+   * The user sent a message while a take was still recording / transcribing /
+   * correcting: drop everything in flight and return the mic to idle, so no
+   * late transcript lands in the composer after the send (field complaint,
+   * 2026-12-06). Bumping stopGeneration makes the running stopAndTranscribe
+   * skip its now-stale delivery; cancelPending covers the corrector window
+   * via the gen check in deliverTranscript.
+   */
+  cancelPendingTranscript(): void {
+    if (this.state !== 'recording' && this.state !== 'transcribing') {
+      return;
+    }
+    this.stopGeneration++;
+    this.cleanup();
+    this.setState('idle');
+    log('[voice] send during voice pipeline — in-flight take cancelled, transcript dropped');
   }
 
   /**

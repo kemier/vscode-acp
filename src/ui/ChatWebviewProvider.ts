@@ -2296,6 +2296,10 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
     // Voice Memory feedback: if this send carries a recent voice transcript
     // (verbatim or hand-edited), record the outcome for the review command.
     this.voiceInput.captureFeedback(text, activeId);
+    // Sending cancels any in-flight voice take: the funnel (transcribing /
+    // corrector) must not drop a late transcript into the composer after the
+    // user already sent (field complaint, 2026-12-06).
+    this.voiceInput.cancelPendingTranscript();
 
     // Snapshot the text the USER typed before screen-recording / context
     // augmentation rewrites the wire payload.
@@ -12411,6 +12415,7 @@ function handleSend() {
       micBtn.classList.remove('ready');
       voicePartialRange = null;
       voicePartialText = '';
+      voiceSliceDropped = false;
     }
     micBtn.textContent = next === 'recording' ? '⏺' : next === 'transcribing' ? '⏳' : '🎙';
     micBtn.title = next === 'recording'
@@ -12466,23 +12471,37 @@ function handleSend() {
   }
   var voicePartialRange = null;
   var voicePartialText = '';
+  // Set when the user deletes the live voice slice mid-take: the take's
+  // remaining partials and the final transcript are then dropped instead of
+  // resurrecting deleted text into the composer (field complaint, 2026-12-06).
+  var voiceSliceDropped = false;
   function voiceNeedsLead(before) {
     if (!before) return false;
     var code = before.charCodeAt(before.length - 1);
     return code !== 32 && code !== 9 && code !== 10 && code !== 13;
   }
   function writeVoiceSlice(text) {
+    if (voiceSliceDropped) return;
     var start;
     var endSel;
     var before;
     var after;
     var lead;
+    var idx = -1;
     if (voicePartialRange && promptInput.value.slice(voicePartialRange.start, voicePartialRange.end) === voicePartialText) {
-      start = voicePartialRange.start;
-      before = promptInput.value.slice(0, start);
-      after = promptInput.value.slice(voicePartialRange.end);
-      lead = voicePartialText.charAt(0) === ' ' ? ' ' : (voiceNeedsLead(before) ? ' ' : '');
-    } else {
+      idx = voicePartialRange.start;
+    } else if (voicePartialText) {
+      idx = promptInput.value.lastIndexOf(voicePartialText);
+      if (idx === -1) {
+        // The user deleted the live slice — stop painting this take entirely.
+        voiceSliceDropped = true;
+        voicePartialRange = null;
+        voicePartialText = '';
+        return;
+      }
+    }
+    if (idx === -1) {
+      // First paint of the take: insert at the cursor.
       start = promptInput.selectionStart;
       endSel = promptInput.selectionEnd;
       if (typeof start !== 'number') start = promptInput.value.length;
@@ -12490,6 +12509,11 @@ function handleSend() {
       before = promptInput.value.slice(0, start);
       after = promptInput.value.slice(endSel);
       lead = voiceNeedsLead(before) ? ' ' : '';
+    } else {
+      start = idx;
+      before = promptInput.value.slice(0, start);
+      after = promptInput.value.slice(start + voicePartialText.length);
+      lead = voicePartialText.charAt(0) === ' ' ? ' ' : (voiceNeedsLead(before) ? ' ' : '');
     }
     var slice = lead + text;
     promptInput.value = before + slice + after;
@@ -12503,12 +12527,39 @@ function handleSend() {
   }
   function commitVoiceTranscript(text, autoSend) {
     if (!text) return;
-    if (voicePartialRange) {
-      writeVoiceSlice(text);
+    // User deleted the live slice mid-take: drop the final instead of
+    // resurrecting deleted text (the funnel empties out, 2026-12-06).
+    if (voiceSliceDropped || (voicePartialText && promptInput.value.lastIndexOf(voicePartialText) === -1)) {
+      voiceSliceDropped = true;
       voicePartialRange = null;
       voicePartialText = '';
-      if (autoSend) handleSend();
+      console.log('[voice] voice slice deleted by user — final transcript dropped');
+      if (typeof setVoiceState === 'function') setVoiceState('idle');
       return;
+    }
+    if (voicePartialRange && voicePartialText) {
+      var idx = -1;
+      if (promptInput.value.slice(voicePartialRange.start, voicePartialRange.end) === voicePartialText) {
+        idx = voicePartialRange.start;
+      } else {
+        idx = promptInput.value.lastIndexOf(voicePartialText);
+      }
+      if (idx >= 0) {
+        var before = promptInput.value.slice(0, idx);
+        var after = promptInput.value.slice(idx + voicePartialText.length);
+        var lead = voicePartialText.charAt(0) === ' ' ? ' ' : (voiceNeedsLead(before) ? ' ' : '');
+        var slice = lead + text;
+        promptInput.value = before + slice + after;
+        var caret = idx + slice.length;
+        promptInput.selectionStart = caret;
+        promptInput.selectionEnd = caret;
+        voicePartialRange = null;
+        voicePartialText = '';
+        promptInput.dispatchEvent(new Event('input', { bubbles: true }));
+        promptInput.focus();
+        if (autoSend) handleSend();
+        return;
+      }
     }
     insertVoiceTranscript(text, autoSend);
   }
