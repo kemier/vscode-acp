@@ -100,6 +100,23 @@ export function pickExactSkillId(
   return hit?.skill_id ?? null;
 }
 
+import { context, trace } from '@opentelemetry/api';
+
+/** 把当前 OTel context 的 traceparent 注入 memory 网关调用：网关透传给
+ *  proxy，proxy 的 inbound-join 把 recall/embedding 挂进当前 trace。 */
+function withTraceparent(headers: Record<string, string>): Record<string, string> {
+  try {
+    const sc = trace.getSpanContext(context.active());
+    if (!sc?.traceId || !sc?.spanId) {
+      return headers;
+    }
+    const flags = (sc.traceFlags & 1) === 1 ? '01' : '00';
+    return { ...headers, traceparent: `00-${sc.traceId}-${sc.spanId}-${flags}` };
+  } catch {
+    return headers;
+  }
+}
+
 export class MemoryHttpClient {
   private readonly endpoint: string;
   private readonly serviceId: string;
@@ -188,7 +205,7 @@ export class MemoryHttpClient {
     try {
       const response = await fetch(`${this.endpoint}${path}`, {
         method: 'POST',
-        headers: this.headers,
+        headers: withTraceparent(this.headers),
         body: JSON.stringify(body),
         signal: controller.signal,
       });
