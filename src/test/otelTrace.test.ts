@@ -115,11 +115,14 @@ suite('OTel: ACP tool calls become execute_tool spans', () => {
   });
 
   test('other session/update kinds are ignored', () => {
+    // The turn header ends at turn start (setup), so baseline = whatever the
+    // setup already exported; ignored updates must add nothing.
+    const before = exporter.getFinishedSpans().map((s) => s.name);
     handler.handleUpdate(frame('s1', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hi' } }));
     handler.handleUpdate(frame('s1', { sessionUpdate: 'plan', entries: [] }));
     assert.deepStrictEqual(
       exporter.getFinishedSpans().map((s) => s.name),
-      [],
+      before,
     );
   });
 });

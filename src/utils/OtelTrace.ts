@@ -240,16 +240,24 @@ export function otelTurnStart(sessionId: string, text: string, modelId?: string)
   if (modelId) {
     attrs['acp.model'] = modelId;
   }
-  // One trace per TURN, root = this span: it ENDS when the turn ends, so the
-  // trace gets its name/input/output from a real root (Langfuse v4 derives
-  // trace-level metadata from the root span) and the tree (tools, recall)
-  // renders under it. The prompt preview in the name makes the row
-  // identifiable in the Tracing table; `invoke_agent` prefix keeps the
-  // operation-type mapping intact.
+  // One trace per TURN with an immediately-ended header root: the header
+  // carries the name + prompt input and ENDS at turn start, so the trace has
+  // its root (and name) from the first child onward. This is deliberate —
+  // making the root live for the whole turn meant a sendPrompt promise that
+  // never settles (stalled agent stream) skipped the finally block, leaving
+  // the root unended and therefore never exported, while its tool children
+  // dangled under a parent absent from the trace. An ended parent is valid
+  // OTel: children nest under it regardless. Turn duration shows as the
+  // trace span (header start → last child end).
   s.turn = tracer!.startSpan(`invoke_agent ${text.slice(0, 60).trim()}`, {
     kind: SpanKind.INTERNAL,
-    attributes: attrs,
+    attributes: {
+      ...attrs,
+      // Langfuse trace Input panel: the prompt that opened this turn.
+      'langfuse.observation.input': capJson(text.slice(0, 2000), PHASE_CONTENT_CAP),
+    },
   });
+  s.turn.end();
   // A new turn supersedes leftover tool entries from an abandoned turn.
   for (const orphan of s.tools.values()) {
     orphan.end();
