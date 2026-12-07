@@ -459,6 +459,11 @@
           "default": false,
           "markdownDescription": "Export spans to Langfuse over OTLP. Resolves `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_HOST` from the extension host's environment, else from the unified env file `~/.config/langfuse/env` (override the path with `ACP_LANGFUSE_ENV_FILE`). Takes precedence over `acp.otel.endpoint` when on; falls back to disabled (with a warning) when the keys are incomplete. Read when the first session starts."
         },
+        "acp.otel.userId": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Value for the `langfuse.user.id` attribute on ACP session traces (Langfuse Users page grouping). Empty defaults to `zaedinzeng`. Read when the first session starts."
+        },
         "acp.debug": {
           "type": "boolean",
           "default": false,

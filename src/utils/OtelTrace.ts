@@ -193,15 +193,19 @@ export function initOtelForTesting(exporter: SpanExporter): void {
 interface SessionTrace {
   turn?: Span;
   tools: Map<string, Span>;
+  agentName?: string;
 }
 const registry = new Map<string, SessionTrace>();
+
+/** Langfuse Users page grouping key; overridable via `acp.otel.userId`. */
+let otelUserId = 'zaedinzeng';
 
 function startChild(parent: Span, name: string, attrs: Record<string, string>): Span {
   const ctx = trace.setSpan(ROOT_CONTEXT, parent);
   return tracer!.startSpan(name, { kind: SpanKind.INTERNAL, attributes: attrs }, ctx);
 }
 
-export function otelSessionStart(sessionId: string, _agentName: string, _cwd: string): void {
+export function otelSessionStart(sessionId: string, agentName: string, _cwd: string): void {
   // No span here on purpose. Langfuse v4 derives trace-level metadata (name,
   // input/output) from the ROOT span, and a root that stays open for a whole
   // session never arrives while the session is live — leaving every trace of
@@ -210,7 +214,9 @@ export function otelSessionStart(sessionId: string, _agentName: string, _cwd: st
   // otelTurnStart), and session-level grouping goes through the
   // `langfuse.session.id` attribute, which the Sessions page groups by.
   // The registry entry is the cross-reload correlation key holder.
-  registry.set(sessionId, { tools: new Map() });
+  otelUserId =
+    vscode.workspace.getConfiguration('acp').get<string>('otel.userId')?.trim() || 'zaedinzeng';
+  registry.set(sessionId, { tools: new Map(), agentName });
 }
 
 export function otelTurnStart(sessionId: string, text: string, modelId?: string): void {
@@ -218,13 +224,17 @@ export function otelTurnStart(sessionId: string, text: string, modelId?: string)
   if (!s || !ensureInit()) {
     return;
   }
-  const attrs: Record<string, string> = {
+  const attrs: Record<string, string | string[]> = {
     'gen_ai.operation.name': 'invoke_agent',
     'acp.prompt_preview': text.slice(0, 120),
     'acp.session_id': sessionId,
     // Langfuse Sessions page groups traces by this key (same key agent-core
     // emits); replaces the old long-lived session span.
     'langfuse.session.id': sessionId,
+    // Trace-level tags (Langfuse reads them off the root span) and the Users
+    // page grouping key.
+    'langfuse.trace.tags': ['client:vscode-acp', `agent:${s.agentName ?? 'unknown'}`],
+    'langfuse.user.id': otelUserId,
     ...CLIENT_ATTRS,
   };
   if (modelId) {

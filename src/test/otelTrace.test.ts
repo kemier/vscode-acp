@@ -96,6 +96,11 @@ suite('OTel: ACP tool calls become execute_tool spans', () => {
     assert.ok(tool && turn);
     assert.strictEqual(tool.spanContext().traceId, turn.spanContext().traceId);
     assert.strictEqual(tool.parentSpanContext?.spanId, turn.spanContext().spanId);
+    // Trace-level grouping attrs on the turn root (Langfuse Sessions/Users).
+    const tags = turn.attributes['langfuse.trace.tags'] as unknown;
+    assert.ok(Array.isArray(tags) && tags.includes('client:vscode-acp'), 'trace tags present');
+    assert.strictEqual(turn.attributes['langfuse.user.id'], 'zaedinzeng');
+    assert.strictEqual(turn.attributes['langfuse.session.id'], 's1');
   });
 
   test('a repeated tool_call for an open id does not orphan the running span', () => {
