@@ -368,6 +368,44 @@ suite('OTel: chat span TTFT from streamed chunks', () => {
   });
 });
 
+suite('OTel: per-call usage and tool input fallback', () => {
+  test('usage_update stamps the open chat span; tool input falls back to title', () => {
+    const exporter = new InMemorySpanExporter();
+    initOtelForTesting(exporter);
+    const handler = new SessionUpdateHandler();
+    otelSessionStart('s-usage', 'Codex CLI', '/workspace/app');
+    otelTurnStart('s-usage', 'prompt', 'model-x');
+    handler.handleUpdate(
+      frame('s-usage', {
+        sessionUpdate: 'usage_update',
+        used: 100,
+        size: 200000,
+        inputTokens: 1200,
+        outputTokens: 34,
+        cacheReadInputTokens: 900,
+      }),
+    );
+    handler.handleUpdate(
+      frame('s-usage', { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'curl -s example' }),
+    );
+    handler.handleUpdate(
+      frame('s-usage', { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' }),
+    );
+    otelTurnEnd('s-usage', false);
+
+    const chats = exporter.getFinishedSpans().filter((s) => s.name.startsWith('chat '));
+    // usage arrived during iteration 1; the tool_call opened iteration 2.
+    assert.strictEqual(chats.length, 2);
+    assert.strictEqual(chats[0].attributes['gen_ai.usage.input_tokens'], '1200');
+    assert.strictEqual(chats[0].attributes['gen_ai.usage.output_tokens'], '34');
+    assert.strictEqual(chats[0].attributes['gen_ai.usage.cache_read.input_tokens'], '900');
+    assert.strictEqual(chats[1].attributes['gen_ai.usage.input_tokens'], undefined);
+    const [tool] = exporter.getFinishedSpans().filter((s) => s.name === 'execute_tool curl -s example');
+    assert.ok(tool, 'tool span without rawInput still ends');
+    assert.strictEqual(tool.attributes['gen_ai.tool.call.arguments'], 'curl -s example');
+  });
+});
+
 suite('OTel: turn model backfill', () => {
   test('otelSetTurnModel stamps the open chat span and names future ones', () => {
     const exporter = new InMemorySpanExporter();

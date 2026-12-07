@@ -1,6 +1,6 @@
 import { log } from '../utils/Logger';
 import { SupersededTurnFilter } from './SupersededTurnFilter';
-import { otelChatFirstChunk, otelSessionUpdate, type OtelToolUpdate } from '../utils/OtelTrace';
+import { otelChatFirstChunk, otelChatUsage, otelSessionUpdate, type OtelToolUpdate } from '../utils/OtelTrace';
 
 import type { SessionNotification } from '@agentclientprotocol/sdk';
 
@@ -66,6 +66,23 @@ export class SessionUpdateHandler {
           ? (content as { text: string }).text
           : undefined;
       otelChatFirstChunk(sessionId, text);
+    }
+    // Per-call token usage (bridge forwards the CLI's breakdown on its
+    // usage_update): stamp it onto the open iteration's chat span so Langfuse
+    // computes cost for IDE-hosted sessions.
+    if (otelUpdate?.sessionUpdate === 'usage_update') {
+      const u = otelUpdate as {
+        inputTokens?: unknown;
+        outputTokens?: unknown;
+        cacheReadInputTokens?: unknown;
+      };
+      const num = (v: unknown): number | undefined =>
+        typeof v === 'number' && v > 0 ? v : undefined;
+      otelChatUsage(sessionId, {
+        input: num(u.inputTokens),
+        output: num(u.outputTokens),
+        cacheRead: num(u.cacheReadInputTokens),
+      });
     }
   }
 

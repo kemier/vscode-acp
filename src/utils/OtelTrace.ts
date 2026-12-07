@@ -311,6 +311,31 @@ function closeChat(s: SessionTrace): void {
 }
 
 /**
+ * Stamp per-call token usage onto the open iteration's chat span, so Langfuse
+ * computes cost for IDE-hosted sessions (the extension never sees the request
+ * payload or the tokens otherwise). The bridge (claude-code-acp) forwards the
+ * CLI's per-call breakdown on its `usage_update` session/update.
+ */
+export function otelChatUsage(
+  sessionId: string,
+  usage: { input?: number; output?: number; cacheRead?: number },
+): void {
+  const s = registry.get(sessionId);
+  if (!s?.chat) {
+    return;
+  }
+  const attrs: Record<string, string> = {};
+  if (usage.input && usage.input > 0) attrs['gen_ai.usage.input_tokens'] = String(usage.input);
+  if (usage.output && usage.output > 0) attrs['gen_ai.usage.output_tokens'] = String(usage.output);
+  if (usage.cacheRead && usage.cacheRead > 0) {
+    attrs['gen_ai.usage.cache_read.input_tokens'] = String(usage.cacheRead);
+  }
+  if (Object.keys(attrs).length > 0) {
+    s.chat.setAttributes(attrs);
+  }
+}
+
+/**
  * Backfill the turn's model once it becomes known: the model list arrives
  * asynchronously (SessionManager sets `session.models` after the adapter
  * responds), often after turn start. Future chat spans get it, and the OPEN
@@ -525,6 +550,10 @@ export function otelToolStart(sessionId: string, toolCallId: string, title: stri
     attrs['gen_ai.tool.input_preview'] = JSON.stringify(rawInput).slice(0, 200);
     // Langfuse-mapped tool INPUT (shown as the observation's Input panel).
     attrs['gen_ai.tool.call.arguments'] = capJson(rawInput, TOOL_CONTENT_CAP);
+  } else if (title) {
+    // Some adapters (Bash via claude-code-acp) send no rawInput; the title
+    // carries the command, which is the meaningful input for the panel.
+    attrs['gen_ai.tool.call.arguments'] = capText(title, TOOL_CONTENT_CAP);
   }
   // Tool calls always arrive during an open turn; without one there is no
   // tree to attach to, so skip rather than mint a rootless trace.
