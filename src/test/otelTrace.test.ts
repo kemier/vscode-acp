@@ -153,7 +153,7 @@ suite('OTel: shutdown flushes what is still open', () => {
     otelSessionStart('s8', 'Kiro CLI', '/workspace/app');
     otelTurnStart('s8', 'still running');
     await otelShutdown();
-    assert.deepStrictEqual(exported.sort(), ['acp.session', 'invoke_agent']);
+    assert.deepStrictEqual(exported.sort(), ['acp.session Kiro CLI', 'invoke_agent']);
   });
 });
 

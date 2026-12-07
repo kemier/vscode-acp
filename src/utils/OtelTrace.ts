@@ -206,7 +206,10 @@ export function otelSessionStart(sessionId: string, agentName: string, cwd: stri
   if (!ensureInit()) {
     return;
   }
-  const session = tracer!.startSpan('acp.session', {
+  // Agent name in the span name (not just an attribute): the Langfuse Tracing
+  // table keys rows off the trace name, and `acp.session` alone makes every
+  // session row indistinguishable.
+  const session = tracer!.startSpan(`acp.session ${agentName}`, {
     kind: SpanKind.INTERNAL,
     attributes: {
       'gen_ai.operation.name': 'session',
@@ -229,20 +232,19 @@ export function otelTurnStart(sessionId: string, text: string, modelId?: string)
   const attrs: Record<string, string> = {
     'gen_ai.operation.name': 'invoke_agent',
     'acp.prompt_preview': text.slice(0, 120),
-    // Each turn is its own trace root: the session span stays open (and
-    // therefore unflushed — SimpleSpanProcessor emits on end only), so
-    // parenting turns to it renders them flat with no root card. The
-    // session_id attribute keeps them groupable in the viewer instead.
     'acp.session_id': sessionId,
     ...CLIENT_ATTRS,
   };
   if (modelId) {
     attrs['acp.model'] = modelId;
   }
-  s.turn = tracer!.startSpan('invoke_agent', {
-    kind: SpanKind.INTERNAL,
-    attributes: attrs,
-  });
+  // Turns are CHILDREN of the session span: one trace per ACP session holding
+  // the full tree (session → turns → tools → memory.recall), which is the
+  // shape the viewer is meant to show. Trade-off: the session root card only
+  // finalizes when the session closes (SimpleSpanProcessor emits on end), but
+  // child spans flush live as they end, so the trace and its tree grow in the
+  // UI from the first turn onward.
+  s.turn = startChild(s.session, 'invoke_agent', attrs);
   // A new turn supersedes leftover tool entries from an abandoned turn.
   for (const orphan of s.tools.values()) {
     orphan.end();
