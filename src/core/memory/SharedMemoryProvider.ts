@@ -527,7 +527,10 @@ export class SharedMemoryProvider {
         } else {
           log(`Memory recall: no hits (agent=${opts.agentName}→${memoryAgentId}, session=${opts.sessionId})`);
         }
-        otelPhaseEnd(recallSpan, false, { 'memory.hits': '0' });
+        otelPhaseEnd(recallSpan, false, { 'memory.hits': '0' }, {
+          input: { query, agent: memoryAgentId, session: opts.sessionId },
+          output: '(no hits)',
+        });
         return [];
       }
 
@@ -550,6 +553,9 @@ export class SharedMemoryProvider {
         'memory.scene_count': String(formatted.sceneCount),
         'memory.skill_count': String(formatted.skillCount),
         'memory.blob_bytes': String(formatted.text.length),
+      }, {
+        input: { query, agent: memoryAgentId, session: opts.sessionId },
+        output: formatted.text,
       });
 
       const block = buildMemoryBlock(formatted.text, opts.supportsEmbedded, memoryAgentId);

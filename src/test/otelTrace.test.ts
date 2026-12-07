@@ -54,7 +54,7 @@ suite('OTel: ACP tool calls become execute_tool spans', () => {
 
   test('the span ends on the terminal tool_call_update, not on in_progress', () => {
     handler.handleUpdate(
-      frame('s1', { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Read', status: 'pending' }),
+      frame('s1', { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Read', status: 'pending', rawInput: { path: '/x' } }),
     );
     handler.handleUpdate(frame('s1', { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'in_progress' }));
     assert.strictEqual(finished('execute_tool Read').length, 0, 'in_progress is not the end of the tool');
@@ -67,6 +67,9 @@ suite('OTel: ACP tool calls become execute_tool spans', () => {
     assert.strictEqual(span.status.code, SpanStatusCode.UNSET);
     assert.strictEqual(span.attributes['gen_ai.tool.call.id'], 't1');
     assert.strictEqual(span.attributes['gen_ai.tool.output_preview'], '{"ok":1}');
+    // Langfuse-mapped tool input/output panels.
+    assert.strictEqual(span.attributes['gen_ai.tool.call.arguments'], '{"path":"/x"}');
+    assert.strictEqual(span.attributes['gen_ai.tool.call.result'], '{"ok":1}');
   });
 
   test('a failed tool marks its span ERROR', () => {
@@ -235,7 +238,10 @@ suite('OTel: memory.recall phase spans', () => {
     otelTurnStart('s-phase', 'hello');
     const span = otelPhaseStart('s-phase', 'memory.recall', { 'memory.include_skills': '1' });
     assert.ok(span);
-    otelPhaseEnd(span, false, { 'memory.hits': '3', 'memory.skill_count': '2' });
+    otelPhaseEnd(span, false, { 'memory.hits': '3', 'memory.skill_count': '2' }, {
+      input: { query: 'q1', agent: 'claude' },
+      output: 'recalled blob',
+    });
     // Unknown session → undefined, never throws (callers instrument unconditionally).
     assert.strictEqual(otelPhaseStart('no-such-session', 'memory.recall', {}), undefined);
     otelTurnEnd('s-phase', false);
@@ -246,6 +252,9 @@ suite('OTel: memory.recall phase spans', () => {
     assert.strictEqual(attrs['memory.hits'], '3');
     assert.strictEqual(attrs['memory.skill_count'], '2');
     assert.strictEqual(attrs['client.name'], 'vscode-acp');
+    // Langfuse-mapped content panels (langfuse.observation.input/output).
+    assert.strictEqual(attrs['langfuse.observation.input'], '{"query":"q1","agent":"claude"}');
+    assert.strictEqual(attrs['langfuse.observation.output'], '"recalled blob"');
     const turn = spans.find((s) => s.name === 'invoke_agent');
     assert.ok(turn);
     assert.strictEqual(phase.parentSpanContext?.spanId, turn.spanContext().spanId);

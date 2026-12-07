@@ -264,6 +264,29 @@ export function otelTurnEnd(sessionId: string, failed: boolean): void {
   s.turn = undefined;
 }
 
+/**
+ * Serialize a value for a Langfuse-mapped content attribute.
+ *
+ * Langfuse reads observation Input/Output from `langfuse.observation.input`
+ * / `.output` (JSON strings) and tool spans from `gen_ai.tool.call.arguments`
+ * / `.result` (langfuse.com/integrations/native/opentelemetry.md). Caps keep
+ * one huge tool result (e.g. an Edit file body) from bloating every OTLP
+ * payload; the marker makes truncation visible in the viewer.
+ */
+function capJson(value: unknown, max: number): string {
+  let text: string;
+  try {
+    text = JSON.stringify(value) ?? 'null';
+  } catch {
+    text = String(value);
+  }
+  if (text.length <= max) return text;
+  return `${text.slice(0, max)}…(truncated ${text.length - max} chars)`;
+}
+
+const TOOL_CONTENT_CAP = 4096;
+const PHASE_CONTENT_CAP = 16384;
+
 export function otelToolStart(sessionId: string, toolCallId: string, title: string, rawInput?: unknown): void {
   const s = registry.get(sessionId);
   if (!s || !toolCallId || s.tools.has(toolCallId)) {
@@ -280,6 +303,8 @@ export function otelToolStart(sessionId: string, toolCallId: string, title: stri
   if (rawInput !== undefined) {
     // Opt-in content discipline (gen_ai conventions): preview only, not the body.
     attrs['gen_ai.tool.input_preview'] = JSON.stringify(rawInput).slice(0, 200);
+    // Langfuse-mapped tool INPUT (shown as the observation's Input panel).
+    attrs['gen_ai.tool.call.arguments'] = capJson(rawInput, TOOL_CONTENT_CAP);
   }
   s.tools.set(toolCallId, startChild(s.turn ?? s.session, `execute_tool ${title}`, attrs));
 }
@@ -302,6 +327,8 @@ export function otelToolEnd(sessionId: string, toolCallId: string, failed: boole
     // capped, never the whole body.
     span.setAttributes({
       'gen_ai.tool.output_preview': JSON.stringify(rawOutput).slice(0, 200),
+      // Langfuse-mapped tool OUTPUT (shown as the observation's Output panel).
+      'gen_ai.tool.call.result': capJson(rawOutput, TOOL_CONTENT_CAP),
     });
   }
   span.end();
@@ -327,13 +354,22 @@ export function otelPhaseStart(
 /**
  * End a phase span from `otelPhaseStart`. `attrs` are applied before end;
  * `failed` marks the span ERROR (first-red-span layer attribution).
+ * `io` populates the Langfuse-mapped Input/Output panels
+ * (`langfuse.observation.input` / `.output`, JSON strings).
  */
 export function otelPhaseEnd(
   span: Span | undefined,
   failed: boolean,
   attrs?: Record<string, string>,
+  io?: { input?: unknown; output?: unknown },
 ): void {
   if (!span) return;
+  if (io) {
+    const content: Record<string, string> = {};
+    if (io.input !== undefined) content['langfuse.observation.input'] = capJson(io.input, PHASE_CONTENT_CAP);
+    if (io.output !== undefined) content['langfuse.observation.output'] = capJson(io.output, PHASE_CONTENT_CAP);
+    if (Object.keys(content).length > 0) span.setAttributes(content);
+  }
   if (attrs) span.setAttributes(attrs);
   if (failed) span.setStatus({ code: SpanStatusCode.ERROR, message: 'phase failed' });
   span.end();
