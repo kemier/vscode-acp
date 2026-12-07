@@ -191,7 +191,6 @@ export function initOtelForTesting(exporter: SpanExporter): void {
 }
 
 interface SessionTrace {
-  session: Span;
   turn?: Span;
   tools: Map<string, Span>;
 }
@@ -202,49 +201,45 @@ function startChild(parent: Span, name: string, attrs: Record<string, string>): 
   return tracer!.startSpan(name, { kind: SpanKind.INTERNAL, attributes: attrs }, ctx);
 }
 
-export function otelSessionStart(sessionId: string, agentName: string, cwd: string): void {
-  if (!ensureInit()) {
-    return;
-  }
-  // Agent name in the span name (not just an attribute): the Langfuse Tracing
-  // table keys rows off the trace name, and `acp.session` alone makes every
-  // session row indistinguishable.
-  const session = tracer!.startSpan(`acp.session ${agentName}`, {
-    kind: SpanKind.INTERNAL,
-    attributes: {
-      'gen_ai.operation.name': 'session',
-      'acp.agent': agentName,
-      'acp.cwd': cwd,
-      // The registry key is otherwise invisible to the viewer — it is the
-      // cross-reload correlation key.
-      'acp.session_id': sessionId,
-      ...CLIENT_ATTRS,
-    },
-  });
-  registry.set(sessionId, { session, tools: new Map() });
+export function otelSessionStart(sessionId: string, _agentName: string, _cwd: string): void {
+  // No span here on purpose. Langfuse v4 derives trace-level metadata (name,
+  // input/output) from the ROOT span, and a root that stays open for a whole
+  // session never arrives while the session is live — leaving every trace of
+  // that session nameless and unfindable (langfuse issues #12984/#11127
+  // family). Instead each turn is its own trace with an ended root (see
+  // otelTurnStart), and session-level grouping goes through the
+  // `langfuse.session.id` attribute, which the Sessions page groups by.
+  // The registry entry is the cross-reload correlation key holder.
+  registry.set(sessionId, { tools: new Map() });
 }
 
 export function otelTurnStart(sessionId: string, text: string, modelId?: string): void {
   const s = registry.get(sessionId);
-  if (!s) {
+  if (!s || !ensureInit()) {
     return;
   }
   const attrs: Record<string, string> = {
     'gen_ai.operation.name': 'invoke_agent',
     'acp.prompt_preview': text.slice(0, 120),
     'acp.session_id': sessionId,
+    // Langfuse Sessions page groups traces by this key (same key agent-core
+    // emits); replaces the old long-lived session span.
+    'langfuse.session.id': sessionId,
     ...CLIENT_ATTRS,
   };
   if (modelId) {
     attrs['acp.model'] = modelId;
   }
-  // Turns are CHILDREN of the session span: one trace per ACP session holding
-  // the full tree (session → turns → tools → memory.recall), which is the
-  // shape the viewer is meant to show. Trade-off: the session root card only
-  // finalizes when the session closes (SimpleSpanProcessor emits on end), but
-  // child spans flush live as they end, so the trace and its tree grow in the
-  // UI from the first turn onward.
-  s.turn = startChild(s.session, 'invoke_agent', attrs);
+  // One trace per TURN, root = this span: it ENDS when the turn ends, so the
+  // trace gets its name/input/output from a real root (Langfuse v4 derives
+  // trace-level metadata from the root span) and the tree (tools, recall)
+  // renders under it. The prompt preview in the name makes the row
+  // identifiable in the Tracing table; `invoke_agent` prefix keeps the
+  // operation-type mapping intact.
+  s.turn = tracer!.startSpan(`invoke_agent ${text.slice(0, 60).trim()}`, {
+    kind: SpanKind.INTERNAL,
+    attributes: attrs,
+  });
   // A new turn supersedes leftover tool entries from an abandoned turn.
   for (const orphan of s.tools.values()) {
     orphan.end();
@@ -298,6 +293,7 @@ export function otelToolStart(sessionId: string, toolCallId: string, title: stri
     'gen_ai.tool.name': title,
     'gen_ai.tool.call.id': toolCallId,
     'acp.session_id': sessionId,
+    'langfuse.session.id': sessionId,
     ...CLIENT_ATTRS,
   };
   if (rawInput !== undefined) {
@@ -306,7 +302,12 @@ export function otelToolStart(sessionId: string, toolCallId: string, title: stri
     // Langfuse-mapped tool INPUT (shown as the observation's Input panel).
     attrs['gen_ai.tool.call.arguments'] = capJson(rawInput, TOOL_CONTENT_CAP);
   }
-  s.tools.set(toolCallId, startChild(s.turn ?? s.session, `execute_tool ${title}`, attrs));
+  // Tool calls always arrive during an open turn; without one there is no
+  // tree to attach to, so skip rather than mint a rootless trace.
+  if (!s.turn) {
+    return;
+  }
+  s.tools.set(toolCallId, startChild(s.turn, `execute_tool ${title}`, attrs));
 }
 
 export function otelToolEnd(sessionId: string, toolCallId: string, failed: boolean, rawOutput?: unknown): void {
@@ -347,8 +348,11 @@ export function otelPhaseStart(
 ): Span | undefined {
   if (!ensureInit()) return undefined;
   const s = registry.get(sessionId);
-  if (!s) return undefined;
-  return startChild(s.turn ?? s.session, name, { ...CLIENT_ATTRS, ...attrs });
+  // Phase spans only make sense inside an open turn (recall happens during
+  // prompt construction, after turn start); without a turn there is no tree
+  // to attach to, so skip rather than mint a nameless rootless trace.
+  if (!s?.turn) return undefined;
+  return startChild(s.turn, name, { 'langfuse.session.id': sessionId, ...CLIENT_ATTRS, ...attrs });
 }
 
 /**
@@ -421,7 +425,6 @@ export function otelSessionEnd(sessionId: string): void {
   if (s.turn) {
     s.turn.end();
   }
-  s.session.end();
 }
 
 /**

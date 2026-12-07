@@ -92,7 +92,7 @@ suite('OTel: ACP tool calls become execute_tool spans', () => {
     handler.handleUpdate(frame('s1', { sessionUpdate: 'tool_call_update', toolCallId: 't4', status: 'completed' }));
     otelTurnEnd('s1', false);
     const [tool] = finished('execute_tool Edit');
-    const [turn] = finished('invoke_agent');
+    const [turn] = finished('invoke_agent fix the build');
     assert.ok(tool && turn);
     assert.strictEqual(tool.spanContext().traceId, turn.spanContext().traceId);
     assert.strictEqual(tool.parentSpanContext?.spanId, turn.spanContext().spanId);
@@ -124,6 +124,7 @@ suite('OTel: the provider stays private to this extension', () => {
     const exporter = new InMemorySpanExporter();
     initOtelForTesting(exporter);
     otelSessionStart('s9', 'Claude Code', '/workspace/app');
+    otelTurnStart('s9', 'probe');
     otelSessionEnd('s9');
     assert.strictEqual(exporter.getFinishedSpans().length, 1, 'spans still reach our own exporter');
     // If we had registered globally, this second registration would be refused as a
@@ -139,7 +140,7 @@ suite('OTel: the provider stays private to this extension', () => {
 });
 
 suite('OTel: shutdown flushes what is still open', () => {
-  test('otelShutdown ends and exports the open session span', async () => {
+  test('otelShutdown ends and exports the open turn span', async () => {
     // InMemorySpanExporter.shutdown() forgets what it holds, so record exports as
     // they happen — the shutdown is exactly what is being tested.
     const exported: string[] = [];
@@ -156,7 +157,7 @@ suite('OTel: shutdown flushes what is still open', () => {
     otelSessionStart('s8', 'Kiro CLI', '/workspace/app');
     otelTurnStart('s8', 'still running');
     await otelShutdown();
-    assert.deepStrictEqual(exported.sort(), ['acp.session Kiro CLI', 'invoke_agent']);
+    assert.deepStrictEqual(exported.sort(), ['invoke_agent still running']);
   });
 });
 
@@ -255,7 +256,7 @@ suite('OTel: memory.recall phase spans', () => {
     // Langfuse-mapped content panels (langfuse.observation.input/output).
     assert.strictEqual(attrs['langfuse.observation.input'], '{"query":"q1","agent":"claude"}');
     assert.strictEqual(attrs['langfuse.observation.output'], '"recalled blob"');
-    const turn = spans.find((s) => s.name === 'invoke_agent');
+    const turn = spans.find((s) => s.name.startsWith('invoke_agent'));
     assert.ok(turn);
     assert.strictEqual(phase.parentSpanContext?.spanId, turn.spanContext().spanId);
   });
