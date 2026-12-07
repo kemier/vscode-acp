@@ -347,6 +347,9 @@ export function otelToolEnd(sessionId: string, toolCallId: string, failed: boole
     span.setAttributes({
       'gen_ai.tool.output_preview': JSON.stringify(rawOutput).slice(0, 200),
       // Langfuse-mapped tool OUTPUT (shown as the observation's Output panel).
+      // langfuse.observation.output is the primary mapping key; the
+      // gen_ai.tool.call.result alias covers the GenAI-semconv path.
+      'langfuse.observation.output': capJson(rawOutput, TOOL_CONTENT_CAP),
       'gen_ai.tool.call.result': capJson(rawOutput, TOOL_CONTENT_CAP),
     });
   }
@@ -405,6 +408,8 @@ export interface OtelToolUpdate {
   status?: string | null;
   rawInput?: unknown;
   rawOutput?: unknown;
+  /** ACP content blocks — many tools report results here, not in rawOutput. */
+  content?: unknown;
 }
 
 /**
@@ -427,7 +432,8 @@ export function otelSessionUpdate(sessionId: string, update: OtelToolUpdate | un
     return;
   }
   if (update.status === 'completed' || update.status === 'failed') {
-    otelToolEnd(sessionId, id, update.status === 'failed', update.rawOutput);
+    // Many tools report results in ACP content blocks, not rawOutput.
+    otelToolEnd(sessionId, id, update.status === 'failed', update.rawOutput ?? update.content);
   }
 }
 
