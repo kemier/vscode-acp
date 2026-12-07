@@ -305,6 +305,38 @@ export function otelToolEnd(sessionId: string, toolCallId: string, failed: boole
   span.end();
 }
 
+/**
+ * Phase span under the current turn (session span when no turn is open) —
+ * for extension-internal work that is not part of the ACP tool stream, e.g.
+ * memory recall / skill injection. Returns undefined when tracing is off or
+ * the session is unknown, so callers can instrument unconditionally.
+ */
+export function otelPhaseStart(
+  sessionId: string,
+  name: string,
+  attrs: Record<string, string>,
+): Span | undefined {
+  if (!ensureInit()) return undefined;
+  const s = registry.get(sessionId);
+  if (!s) return undefined;
+  return startChild(s.turn ?? s.session, name, { ...CLIENT_ATTRS, ...attrs });
+}
+
+/**
+ * End a phase span from `otelPhaseStart`. `attrs` are applied before end;
+ * `failed` marks the span ERROR (first-red-span layer attribution).
+ */
+export function otelPhaseEnd(
+  span: Span | undefined,
+  failed: boolean,
+  attrs?: Record<string, string>,
+): void {
+  if (!span) return;
+  if (attrs) span.setAttributes(attrs);
+  if (failed) span.setStatus({ code: SpanStatusCode.ERROR, message: 'phase failed' });
+  span.end();
+}
+
 /** The fields of an ACP session/update this module reads. */
 export interface OtelToolUpdate {
   sessionUpdate?: string;

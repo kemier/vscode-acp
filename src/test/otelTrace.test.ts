@@ -13,6 +13,8 @@ import {
   otelToolStart,
   otelTurnEnd,
   otelTurnStart,
+  otelPhaseStart,
+  otelPhaseEnd,
   parseLangfuseEnvFile,
   buildLangfuseTarget,
 } from '../utils/OtelTrace';
@@ -222,5 +224,30 @@ suite('OTel: Langfuse target and client attribution', () => {
       assert.strictEqual(attrs['client.name'], 'vscode-acp');
       assert.match(String(attrs['client.id']), /^[0-9a-f]{8}$/);
     }
+  });
+});
+
+suite('OTel: memory.recall phase spans', () => {
+  test('phase spans nest under the turn and carry count attrs', () => {
+    const exporter = new InMemorySpanExporter();
+    initOtelForTesting(exporter);
+    otelSessionStart('s-phase', 'Codex CLI', '/workspace/app');
+    otelTurnStart('s-phase', 'hello');
+    const span = otelPhaseStart('s-phase', 'memory.recall', { 'memory.include_skills': '1' });
+    assert.ok(span);
+    otelPhaseEnd(span, false, { 'memory.hits': '3', 'memory.skill_count': '2' });
+    // Unknown session → undefined, never throws (callers instrument unconditionally).
+    assert.strictEqual(otelPhaseStart('no-such-session', 'memory.recall', {}), undefined);
+    otelTurnEnd('s-phase', false);
+    const spans = exporter.getFinishedSpans();
+    const phase = spans.find((s) => s.name === 'memory.recall');
+    assert.ok(phase);
+    const attrs = phase.attributes as Record<string, unknown>;
+    assert.strictEqual(attrs['memory.hits'], '3');
+    assert.strictEqual(attrs['memory.skill_count'], '2');
+    assert.strictEqual(attrs['client.name'], 'vscode-acp');
+    const turn = spans.find((s) => s.name === 'invoke_agent');
+    assert.ok(turn);
+    assert.strictEqual(phase.parentSpanContext?.spanId, turn.spanContext().spanId);
   });
 });

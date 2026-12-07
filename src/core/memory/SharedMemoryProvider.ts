@@ -21,6 +21,7 @@ import type { ContentBlock } from '@agentclientprotocol/sdk';
 import type { SessionNotification } from '@agentclientprotocol/sdk';
 
 import { buildMemoryBlock } from '../ContextBlockBuilder';
+import { otelPhaseStart, otelPhaseEnd } from '../../utils/OtelTrace';
 import type { SessionUpdateHandler } from '../../handlers/SessionUpdateHandler';
 import { log, logError } from '../../utils/Logger';
 import { isMemoryConfigured, readMemorySettings, type MemorySettings } from './MemoryConfig';
@@ -291,6 +292,19 @@ export class SharedMemoryProvider {
     }
     const recallT0 = settings.debug ? performance.now() : 0;
 
+    // memory.recall phase span — hangs under the current turn (or session),
+    // so Langfuse shows WHAT context was injected per turn (L1 / persona /
+    // scenes / skills / skill-tools counts) and how long the recall took.
+    // No-op when tracing is off or the session is unknown.
+    const recallSpan = otelPhaseStart(opts.sessionId, 'memory.recall', {
+      'acp.agent': opts.agentName ?? '?',
+      'memory.has_query': hasQuery ? '1' : '0',
+      'memory.include_persona': includePersona ? '1' : '0',
+      'memory.include_scene_nav': includeSceneNav ? '1' : '0',
+      'memory.include_skills': includeSkills ? '1' : '0',
+      'memory.include_skill_tools': includeSkillTools ? '1' : '0',
+    });
+
     try {
       const armT0 = settings.debug ? performance.now() : 0;
       // The L1 semantic search is the only arm that genuinely requires a
@@ -513,6 +527,7 @@ export class SharedMemoryProvider {
         } else {
           log(`Memory recall: no hits (agent=${opts.agentName}→${memoryAgentId}, session=${opts.sessionId})`);
         }
+        otelPhaseEnd(recallSpan, false, { 'memory.hits': '0' });
         return [];
       }
 
@@ -529,6 +544,14 @@ export class SharedMemoryProvider {
         );
       }
 
+      otelPhaseEnd(recallSpan, false, {
+        'memory.hits': String(formatted.l1Count),
+        'memory.persona': formatted.hasPersona ? '1' : '0',
+        'memory.scene_count': String(formatted.sceneCount),
+        'memory.skill_count': String(formatted.skillCount),
+        'memory.blob_bytes': String(formatted.text.length),
+      });
+
       const block = buildMemoryBlock(formatted.text, opts.supportsEmbedded, memoryAgentId);
       if (block) {
         return [block];
@@ -538,6 +561,7 @@ export class SharedMemoryProvider {
       return [{ type: 'text', text: formatted.text } as ContentBlock];
     } catch (e) {
       logError('Memory recall failed', e);
+      otelPhaseEnd(recallSpan, true);
       return [];
     }
   }
