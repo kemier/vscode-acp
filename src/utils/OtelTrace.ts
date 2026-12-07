@@ -50,7 +50,18 @@ const CLIENT_ID = randomUUID().slice(0, 8);
 const CLIENT_ATTRS: Record<string, string> = {
   'client.name': 'vscode-acp',
   'client.id': CLIENT_ID,
+  // Which editor host exports (VS Code and Cursor report the same client.name);
+  // distinguishes otherwise-identical spans in Langfuse.
+  'client.editor': clientEditorName(),
 };
+
+function clientEditorName(): string {
+  try {
+    return vscode.env?.appName || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
 
 /** The configured OTLP traces endpoint, or '' when tracing is off. */
 function configuredEndpoint(): string {
