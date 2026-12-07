@@ -9,8 +9,12 @@ import {
   otelSessionEnd,
   otelSessionStart,
   otelShutdown,
+  otelToolEnd,
+  otelToolStart,
   otelTurnEnd,
   otelTurnStart,
+  parseLangfuseEnvFile,
+  buildLangfuseTarget,
 } from '../utils/OtelTrace';
 
 /**
@@ -159,5 +163,64 @@ suite('OTel: the setting is declared where VS Code reads it', () => {
     assert.ok(prop, 'declared');
     assert.strictEqual(prop.type, 'string');
     assert.strictEqual(prop.default, '');
+  });
+});
+
+suite('OTel: Langfuse target and client attribution', () => {
+  test('parseLangfuseEnvFile parses KEY=VALUE and skips comments/blank lines', () => {
+    const parsed = parseLangfuseEnvFile(
+      '# comment\nLANGFUSE_HOST=http://127.0.0.1:3000\n\nLANGFUSE_PUBLIC_KEY=pk-lf-x\nBAD LINE\n=nokey\n',
+    );
+    assert.strictEqual(parsed['LANGFUSE_HOST'], 'http://127.0.0.1:3000');
+    assert.strictEqual(parsed['LANGFUSE_PUBLIC_KEY'], 'pk-lf-x');
+    assert.strictEqual(Object.keys(parsed).length, 2);
+  });
+
+  test('buildLangfuseTarget builds the OTLP traces URL and Basic auth header', () => {
+    const target = buildLangfuseTarget({
+      publicKey: 'pk-lf-test',
+      secretKey: 'sk-lf-test',
+      host: 'http://127.0.0.1:3000',
+    });
+    assert.ok(target);
+    assert.strictEqual(target.url, 'http://127.0.0.1:3000/api/public/otel/v1/traces');
+    const token = Buffer.from('pk-lf-test:sk-lf-test').toString('base64');
+    assert.strictEqual(target.headers['Authorization'], `Basic ${token}`);
+    assert.strictEqual(target.headers['x-langfuse-ingestion-version'], '4');
+  });
+
+  test('buildLangfuseTarget normalizes hosts that already carry the OTLP path', () => {
+    const target = buildLangfuseTarget({
+      publicKey: 'pk',
+      secretKey: 'sk',
+      host: 'https://lf.example.com/api/public/otel',
+    });
+    assert.ok(target);
+    assert.strictEqual(target.url, 'https://lf.example.com/api/public/otel/v1/traces');
+  });
+
+  test('buildLangfuseTarget returns null on incomplete credentials', () => {
+    assert.strictEqual(buildLangfuseTarget({ publicKey: '', secretKey: 'sk' }), null);
+    assert.strictEqual(buildLangfuseTarget({ publicKey: 'pk', secretKey: '  ' }), null);
+  });
+
+  test('session/turn/tool spans carry client.name and client.id', async () => {
+    const exporter = new InMemorySpanExporter();
+    initOtelForTesting(exporter);
+    otelSessionStart('s-client', 'Codex CLI', '/workspace/app');
+    otelTurnStart('s-client', 'hello', 'gpt-5');
+    otelToolStart('s-client', 't-client', 'Bash', {});
+    otelToolEnd('s-client', 't-client', false);
+    otelTurnEnd('s-client', false);
+    // Assert BEFORE otelShutdown: InMemorySpanExporter.shutdown() clears its
+    // stored spans (sdk-trace-base 2.x), so reading after shutdown always
+    // yields an empty list.
+    const spans = exporter.getFinishedSpans();
+    assert.ok(spans.length >= 2);
+    for (const span of spans) {
+      const attrs = span.attributes as Record<string, unknown>;
+      assert.strictEqual(attrs['client.name'], 'vscode-acp');
+      assert.match(String(attrs['client.id']), /^[0-9a-f]{8}$/);
+    }
   });
 });

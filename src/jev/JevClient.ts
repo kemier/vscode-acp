@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { clientAttributionHeaders } from '../utils/clientIdentity';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -197,6 +198,7 @@ export class JevClient {
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${this.cfg.apiKey}`,
+            ...clientAttributionHeaders(),
           },
           body,
           signal: AbortSignal.timeout(this.cfg.timeoutMs),

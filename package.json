@@ -448,6 +448,17 @@
           "default": "",
           "markdownDescription": "OTLP/HTTP traces endpoint for ACP session, turn and tool spans (e.g. `http://localhost:4318/v1/traces`). Empty disables tracing unless `OTEL_TRACES_ENDPOINT` is set in the extension host's environment. Read when the first session starts."
         },
+        "acp.otel.headers": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": { "type": "string" },
+          "description": "Extra HTTP headers sent with every OTLP export (e.g. collector auth). Merged over the Langfuse auth header when `acp.otel.langfuse` is on. Read when the first session starts."
+        },
+        "acp.otel.langfuse": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Export spans to Langfuse over OTLP. Resolves `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_HOST` from the extension host's environment, else from the unified env file `~/.config/langfuse/env` (override the path with `ACP_LANGFUSE_ENV_FILE`). Takes precedence over `acp.otel.endpoint` when on; falls back to disabled (with a warning) when the keys are incomplete. Read when the first session starts."
+        },
         "acp.debug": {
           "type": "boolean",
           "default": false,

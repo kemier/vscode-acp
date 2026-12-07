@@ -11,6 +11,7 @@
  * This module is vscode-free so it stays unit-testable under plain mocha
  * (same constraint as src/core/SessionSummaryFallback.ts).
  */
+import { clientAttributionHeaders } from '../utils/clientIdentity';
 import {
   summarizeViaChatCompletions,
   type FallbackSummarySettings,
@@ -54,7 +55,10 @@ export async function summarizeSession(
 ): Promise<SessionSummaryResult> {
   let primaryError: string;
   try {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...clientAttributionHeaders(),
+    };
     if (settings.apiKey) {
       headers.Authorization = `Bearer ${settings.apiKey}`;
     }

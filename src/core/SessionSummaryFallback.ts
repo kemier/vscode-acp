@@ -12,6 +12,8 @@
  * (same constraint as src/core/memory/*.ts).
  */
 
+import { clientAttributionHeaders } from '../utils/clientIdentity';
+
 export interface FallbackSummarySettings {
   /** OpenAI-compatible base URL, e.g. https://api.deepseek.com. Empty = fallback disabled. */
   fallbackEndpoint: string;
@@ -86,6 +88,7 @@ export async function summarizeViaChatCompletions(
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${settings.fallbackApiKey}`,
+      ...clientAttributionHeaders(),
     },
     body: JSON.stringify({
       model: settings.fallbackModel,

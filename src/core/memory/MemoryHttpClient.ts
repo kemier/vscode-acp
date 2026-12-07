@@ -62,8 +62,16 @@ interface ApiEnvelope<T> {
   data?: T;
 }
 
+import { randomUUID } from 'node:crypto';
 import { log } from '../../utils/Logger';
 import { isRetryableMemoryFetchError, sleep } from './MemoryHttpRetry';
+
+/**
+ * Per-extension-host client instance id (X-Client-Id, 8 hex) — same
+ * attribution convention as OtelTrace and responses-vllm-proxy: the tdai
+ * memory gateway logs client_name/client_id on every api-trace line.
+ */
+const CLIENT_INSTANCE_ID = randomUUID().slice(0, 8);
 
 export { isRetryableMemoryFetchError } from './MemoryHttpRetry';
 
@@ -121,6 +129,9 @@ export class MemoryHttpClient {
       Authorization: `Bearer ${opts.apiKey}`,
       'x-tdai-service-id': opts.serviceId,
       'Content-Type': 'application/json',
+      // Client attribution — the gateway's api-trace logs these per request.
+      'X-Client-Name': 'vscode-acp',
+      'X-Client-Id': CLIENT_INSTANCE_ID,
     };
   }
 

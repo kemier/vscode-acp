@@ -1,4 +1,5 @@
 import { log } from '../utils/Logger';
+import { clientAttributionHeaders } from '../utils/clientIdentity';
 
 /**
  * Phase 2 "listener" corrector (Voice Memory, arXiv:2607.26410): a frozen
@@ -65,6 +66,7 @@ export async function correctTranscript(
         headers: {
           'Content-Type': 'application/json',
           ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
+          ...clientAttributionHeaders(),
         },
         body: JSON.stringify({
           model: cfg.model,

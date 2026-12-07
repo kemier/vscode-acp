@@ -33,11 +33,24 @@ import { trace, ROOT_CONTEXT, Span, SpanKind, SpanStatusCode, Tracer } from '@op
 import { BasicTracerProvider, SimpleSpanProcessor, type SpanExporter } from '@opentelemetry/sdk-trace-base';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
 import { resourceFromAttributes } from '@opentelemetry/resources';
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { log } from '../utils/Logger';
 import * as vscode from 'vscode';
 
 let provider: BasicTracerProvider | undefined;
 let tracer: Tracer | undefined;
+
+/** Per-extension-host client instance id (stable across sessions). */
+const CLIENT_ID = randomUUID().slice(0, 8);
+
+/** Client attribution attrs stamped on every span this module emits. */
+const CLIENT_ATTRS: Record<string, string> = {
+  'client.name': 'vscode-acp',
+  'client.id': CLIENT_ID,
+};
 
 /** The configured OTLP traces endpoint, or '' when tracing is off. */
 function configuredEndpoint(): string {
@@ -52,6 +65,84 @@ function configuredEndpoint(): string {
     }
   }
   return '';
+}
+
+/** Extra headers for the OTLP exporter (`acp.otel.headers`, e.g. collector auth). */
+function configuredHeaders(): Record<string, string> {
+  const raw = vscode.workspace.getConfiguration('acp').get<Record<string, unknown>>('otel.headers');
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw ?? {})) {
+    if (typeof value === 'string' && value) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+/** Parse a KEY=VALUE env file (the unified `~/.config/langfuse/env` shape). */
+export function parseLangfuseEnvFile(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const raw of text.split('\n')) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    out[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+  }
+  return out;
+}
+
+/**
+ * Langfuse OTLP traces target from credentials — pure so tests can drive it
+ * without the vscode configuration surface. Returns null when incomplete.
+ */
+export function buildLangfuseTarget(creds: {
+  publicKey: string;
+  secretKey: string;
+  host?: string;
+}): { url: string; headers: Record<string, string> } | null {
+  const publicKey = creds.publicKey.trim();
+  const secretKey = creds.secretKey.trim();
+  if (!publicKey || !secretKey) {
+    return null;
+  }
+  const host = (creds.host ?? '').trim() || 'https://cloud.langfuse.com';
+  const base = host.replace(/\/+$/, '');
+  const url = base.endsWith('/v1/traces')
+    ? base
+    : base.endsWith('/api/public/otel')
+      ? `${base}/v1/traces`
+      : `${base}/api/public/otel/v1/traces`;
+  const token = Buffer.from(`${publicKey}:${secretKey}`).toString('base64');
+  return {
+    url,
+    headers: {
+      Authorization: `Basic ${token}`,
+      'x-langfuse-ingestion-version': '4',
+    },
+  };
+}
+
+/**
+ * Resolve Langfuse credentials: process env → the unified env file
+ * (`~/.config/langfuse/env`, overridable with `ACP_LANGFUSE_ENV_FILE`).
+ */
+function resolveLangfuseCreds(): { publicKey: string; secretKey: string; host: string } {
+  let fromFile: Record<string, string> = {};
+  const filePath =
+    process.env.ACP_LANGFUSE_ENV_FILE?.trim() || join(homedir(), '.config', 'langfuse', 'env');
+  try {
+    fromFile = parseLangfuseEnvFile(readFileSync(filePath, 'utf8'));
+  } catch {
+    /* missing/unreadable file = no file-based credentials */
+  }
+  const pick = (key: string): string =>
+    process.env[key]?.trim() || fromFile[key]?.trim() || '';
+  return {
+    publicKey: pick('LANGFUSE_PUBLIC_KEY'),
+    secretKey: pick('LANGFUSE_SECRET_KEY'),
+    host: pick('LANGFUSE_HOST') || pick('LANGFUSE_BASE_URL'),
+  };
 }
 
 function install(exporter: SpanExporter): void {
@@ -69,11 +160,25 @@ function ensureInit(): boolean {
   if (tracer) {
     return true;
   }
+  const headers = configuredHeaders();
+  // `acp.otel.langfuse` wins over the raw endpoint: Langfuse needs the Basic
+  // auth header built from the unified env file, which a bare URL cannot carry.
+  if (vscode.workspace.getConfiguration('acp').get<boolean>('otel.langfuse')) {
+    const target = buildLangfuseTarget(resolveLangfuseCreds());
+    if (target) {
+      install(new OTLPTraceExporter({ url: target.url, headers: { ...target.headers, ...headers } }));
+      log(`[otel] session tracing enabled → langfuse ${target.url}`);
+      console.log(`[otel] session tracing enabled → langfuse ${target.url}`);
+      return true;
+    }
+    log('[otel] acp.otel.langfuse is on but LANGFUSE_PUBLIC_KEY/SECRET_KEY are incomplete — tracing off');
+    return false;
+  }
   const url = configuredEndpoint();
   if (!url) {
     return false;
   }
-  install(new OTLPTraceExporter({ url }));
+  install(new OTLPTraceExporter({ url, headers }));
   log(`[otel] session tracing enabled → ${url}`);
   console.log(`[otel] session tracing enabled → ${url}`);
   return true;
@@ -110,6 +215,7 @@ export function otelSessionStart(sessionId: string, agentName: string, cwd: stri
       // The registry key is otherwise invisible to the viewer — it is the
       // cross-reload correlation key.
       'acp.session_id': sessionId,
+      ...CLIENT_ATTRS,
     },
   });
   registry.set(sessionId, { session, tools: new Map() });
@@ -128,6 +234,7 @@ export function otelTurnStart(sessionId: string, text: string, modelId?: string)
     // parenting turns to it renders them flat with no root card. The
     // session_id attribute keeps them groupable in the viewer instead.
     'acp.session_id': sessionId,
+    ...CLIENT_ATTRS,
   };
   if (modelId) {
     attrs['acp.model'] = modelId;
@@ -166,6 +273,7 @@ export function otelToolStart(sessionId: string, toolCallId: string, title: stri
     'gen_ai.tool.name': title,
     'gen_ai.tool.call.id': toolCallId,
     'acp.session_id': sessionId,
+    ...CLIENT_ATTRS,
   };
   if (rawInput !== undefined) {
     // Opt-in content discipline (gen_ai conventions): preview only, not the body.
