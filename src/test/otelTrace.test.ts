@@ -15,6 +15,7 @@ import {
   otelTurnStart,
   otelPhaseStart,
   otelPhaseEnd,
+  otelSetTurnModel,
   parseLangfuseEnvFile,
   buildLangfuseTarget,
 } from '../utils/OtelTrace';
@@ -92,7 +93,7 @@ suite('OTel: ACP tool calls become execute_tool spans', () => {
     handler.handleUpdate(frame('s1', { sessionUpdate: 'tool_call_update', toolCallId: 't4', status: 'completed' }));
     otelTurnEnd('s1', false);
     const [tool] = finished('execute_tool Edit');
-    const [turn] = finished('invoke_agent fix the build');
+    const [turn] = finished('invoke_agent Codex CLI');
     assert.ok(tool && turn);
     assert.strictEqual(tool.spanContext().traceId, turn.spanContext().traceId);
     assert.strictEqual(tool.parentSpanContext?.spanId, turn.spanContext().spanId);
@@ -101,6 +102,8 @@ suite('OTel: ACP tool calls become execute_tool spans', () => {
     assert.ok(Array.isArray(tags) && tags.includes('client:vscode-acp'), 'trace tags present');
     assert.strictEqual(turn.attributes['langfuse.user.id'], 'zaedinzeng');
     assert.strictEqual(turn.attributes['langfuse.session.id'], 's1');
+    // Flat-table Trace Name: v4 对 AGENT 型 root 不自行派生，缺了它 Traces 表整列 "—"。
+    assert.strictEqual(turn.attributes['langfuse.trace.name'], 'invoke_agent Codex CLI');
   });
 
   test('a repeated tool_call for an open id does not orphan the running span', () => {
@@ -134,7 +137,8 @@ suite('OTel: the provider stays private to this extension', () => {
     otelSessionStart('s9', 'Claude Code', '/workspace/app');
     otelTurnStart('s9', 'probe');
     otelSessionEnd('s9');
-    assert.strictEqual(exporter.getFinishedSpans().length, 1, 'spans still reach our own exporter');
+    // turn root + the per-iteration chat span closed at session end.
+    assert.strictEqual(exporter.getFinishedSpans().length, 2, 'spans still reach our own exporter');
     // If we had registered globally, this second registration would be refused as a
     // duplicate — the extension host's global belongs to whoever else needs it.
     const other = new BasicTracerProvider();
@@ -165,7 +169,7 @@ suite('OTel: shutdown flushes what is still open', () => {
     otelSessionStart('s8', 'Kiro CLI', '/workspace/app');
     otelTurnStart('s8', 'still running');
     await otelShutdown();
-    assert.deepStrictEqual(exported.sort(), ['invoke_agent still running']);
+    assert.deepStrictEqual(exported.sort(), ['chat model', 'invoke_agent Kiro CLI']);
   });
 });
 
@@ -261,11 +265,146 @@ suite('OTel: memory.recall phase spans', () => {
     assert.strictEqual(attrs['memory.hits'], '3');
     assert.strictEqual(attrs['memory.skill_count'], '2');
     assert.strictEqual(attrs['client.name'], 'vscode-acp');
+    // memory.recall 是检索步骤 → Langfuse retriever 型（otelPhaseStart 单一来源）。
+    assert.strictEqual(attrs['langfuse.observation.type'], 'retriever');
     // Langfuse-mapped content panels (langfuse.observation.input/output).
     assert.strictEqual(attrs['langfuse.observation.input'], '{"query":"q1","agent":"claude"}');
-    assert.strictEqual(attrs['langfuse.observation.output'], '"recalled blob"');
+    assert.strictEqual(attrs['langfuse.observation.output'], 'recalled blob');
     const turn = spans.find((s) => s.name.startsWith('invoke_agent'));
     assert.ok(turn);
     assert.strictEqual(phase.parentSpanContext?.spanId, turn.spanContext().spanId);
+  });
+});
+
+suite('OTel: per-iteration chat spans between tool calls', () => {
+  let exporter: InMemorySpanExporter;
+  let handler: SessionUpdateHandler;
+
+  setup(() => {
+    exporter = new InMemorySpanExporter();
+    initOtelForTesting(exporter);
+    handler = new SessionUpdateHandler();
+  });
+
+  teardown(async () => {
+    await otelShutdown();
+  });
+
+  test('one chat span per iteration, parented under the turn root', () => {
+    otelSessionStart('s-chat', 'Codex CLI', '/workspace/app');
+    otelTurnStart('s-chat', 'do things', 'model-x');
+    handler.handleUpdate(
+      frame('s-chat', { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Bash' }),
+    );
+    handler.handleUpdate(
+      frame('s-chat', { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' }),
+    );
+    handler.handleUpdate(
+      frame('s-chat', { sessionUpdate: 'tool_call', toolCallId: 't2', title: 'Edit' }),
+    );
+    handler.handleUpdate(
+      frame('s-chat', { sessionUpdate: 'tool_call_update', toolCallId: 't2', status: 'completed' }),
+    );
+    otelTurnEnd('s-chat', false);
+
+    const chats = exporter.getFinishedSpans().filter((s) => s.name.startsWith('chat '));
+    // Two tool calls = three model iterations: before t1, between t1 and t2,
+    // and the final answer step after t2.
+    assert.strictEqual(chats.length, 3);
+    assert.strictEqual(chats[0].attributes['acp.iteration'], '1');
+    assert.strictEqual(chats[2].attributes['acp.iteration'], '3');
+    assert.strictEqual(chats[0].attributes['gen_ai.request.model'], 'model-x');
+    assert.strictEqual(chats[0].attributes['langfuse.observation.type'], 'generation');
+    const turn = exporter.getFinishedSpans().find((s) => s.name.startsWith('invoke_agent'));
+    assert.ok(turn);
+    for (const chat of chats) {
+      assert.strictEqual(chat.parentSpanContext?.spanId, turn.spanContext().spanId);
+    }
+  });
+
+  test('a turn without tool calls still gets one chat span', () => {
+    otelSessionStart('s-noTool', 'Codex CLI', '/workspace/app');
+    otelTurnStart('s-noTool', 'just answer', 'model-y');
+    otelTurnEnd('s-noTool', false);
+    const chats = exporter.getFinishedSpans().filter((s) => s.name.startsWith('chat '));
+    assert.strictEqual(chats.length, 1);
+    assert.strictEqual(chats[0].attributes['acp.iteration'], '1');
+  });
+});
+
+suite('OTel: chat span TTFT from streamed chunks', () => {
+  test('the first streamed chunk stamps the open chat span, later ones do not', () => {
+    const exporter = new InMemorySpanExporter();
+    initOtelForTesting(exporter);
+    const handler = new SessionUpdateHandler();
+    otelSessionStart('s-ttft', 'Codex CLI', '/workspace/app');
+    otelTurnStart('s-ttft', 'prompt', 'model-x');
+    handler.handleUpdate(
+      frame('s-ttft', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hi' } }),
+    );
+    handler.handleUpdate(
+      frame('s-ttft', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' more' } }),
+    );
+    handler.handleUpdate(
+      frame('s-ttft', { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Bash' }),
+    );
+    handler.handleUpdate(
+      frame('s-ttft', { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' }),
+    );
+    otelTurnEnd('s-ttft', false);
+
+    const chats = exporter.getFinishedSpans().filter((s) => s.name.startsWith('chat '));
+    assert.strictEqual(chats.length, 2);
+    const ttft = chats[0].attributes['langfuse.observation.completion_start_time'];
+    assert.ok(ttft, 'first iteration got a TTFT stamp');
+    assert.ok(!Number.isNaN(Date.parse(String(ttft))), 'TTFT is a parseable ISO instant');
+    // Output panel: streamed text accumulated for the iteration.
+    // Raw text in the panel (a JSON-encoded string shows escape quotes).
+    assert.strictEqual(chats[0].attributes['langfuse.observation.output'], 'hi more');
+    assert.strictEqual(chats[0].attributes['langfuse.observation.input'], '[]');
+    // Second iteration saw no chunks → no stamp (Langfuse shows "—", honest).
+    assert.strictEqual(chats[1].attributes['langfuse.observation.completion_start_time'], undefined);
+    assert.strictEqual(chats[1].attributes['langfuse.observation.output'], undefined);
+  });
+});
+
+suite('OTel: turn model backfill', () => {
+  test('otelSetTurnModel stamps the open chat span and names future ones', () => {
+    const exporter = new InMemorySpanExporter();
+    initOtelForTesting(exporter);
+    const handler = new SessionUpdateHandler();
+    otelSessionStart('s-model', 'Codex CLI', '/workspace/app');
+    otelTurnStart('s-model', 'prompt'); // no model known yet
+    otelSetTurnModel('s-model', 'model-z');
+    handler.handleUpdate(
+      frame('s-model', { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Bash' }),
+    );
+    handler.handleUpdate(
+      frame('s-model', { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' }),
+    );
+    otelTurnEnd('s-model', false);
+
+    const chats = exporter.getFinishedSpans().filter((s) => s.name.startsWith('chat '));
+    assert.strictEqual(chats.length, 2);
+    // First span was created before the model arrived: name stays generic but
+    // the attribute is stamped so its row shows the Provided Model Name.
+    assert.strictEqual(chats[0].name, 'chat model');
+    assert.strictEqual(chats[0].attributes['gen_ai.request.model'], 'model-z');
+    // Second span picks the model up in its name and attributes.
+    assert.strictEqual(chats[1].name, 'chat model-z');
+    assert.strictEqual(chats[1].attributes['gen_ai.request.model'], 'model-z');
+  });
+});
+
+suite('OTel: live turn root for the whole turn', () => {
+  test('root exports only when the turn ends', () => {
+    const exporter = new InMemorySpanExporter();
+    initOtelForTesting(exporter);
+    otelSessionStart('s-live', 'Codex CLI', '/workspace/app');
+    otelTurnStart('s-live', 'long turn');
+    const roots = () => exporter.getFinishedSpans().filter((s) => s.name.startsWith('invoke_agent'));
+    assert.strictEqual(roots().length, 0, 'open root is not exported yet');
+    otelTurnEnd('s-live', false);
+    assert.strictEqual(roots().length, 1, 'turn end exports the root');
   });
 });

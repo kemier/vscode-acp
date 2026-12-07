@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { EventEmitter } from 'node:events';
-import { otelSessionStart, otelTurnStart, otelTurnEnd, otelSessionEnd } from '../utils/OtelTrace';
+import { otelSessionStart, otelTurnStart, otelTurnEnd, otelSessionEnd, otelSetTurnModel } from '../utils/OtelTrace';
 
 import type {
   NewSessionResponse,
@@ -2810,6 +2810,9 @@ export class SessionManager extends EventEmitter {
       // The response carries the latest mode/model/configOptions snapshot.
       placeholder.modes = (response as any).modes ?? null;
       placeholder.models = (response as any).models ?? null;
+      // The model list lands asynchronously; backfill the open turn's chat
+      // spans so their Langfuse rows carry the Provided Model Name.
+      otelSetTurnModel(sessionId, placeholder.models?.currentModelId);
       placeholder.configOptions = (response as any).configOptions ?? null;
       placeholder.availableCommands = (response as any).availableCommands ?? placeholder.availableCommands;
 

@@ -1,6 +1,6 @@
 import { log } from '../utils/Logger';
 import { SupersededTurnFilter } from './SupersededTurnFilter';
-import { otelSessionUpdate, type OtelToolUpdate } from '../utils/OtelTrace';
+import { otelChatFirstChunk, otelSessionUpdate, type OtelToolUpdate } from '../utils/OtelTrace';
 
 import type { SessionNotification } from '@agentclientprotocol/sdk';
 
@@ -51,7 +51,22 @@ export class SessionUpdateHandler {
     // OTel: tool calls from every adapter (claude-code-acp, codex-acp, pi-acp)
     // arrive here as tool_call / tool_call_update notifications — one
     // execute_tool span per toolCallId (see utils/OtelTrace).
-    otelSessionUpdate(sessionId, (update as { update?: OtelToolUpdate }).update);
+    const otelUpdate = (update as { update?: OtelToolUpdate }).update;
+    otelSessionUpdate(sessionId, otelUpdate);
+    // TTFT + Output panel: the extension sees the chunk stream even though the
+    // model call happens in the CLI subprocess. First chunk stamps the open
+    // chat span's completion_start_time; all chunks accumulate its text.
+    if (
+      otelUpdate?.sessionUpdate === 'agent_message_chunk' ||
+      otelUpdate?.sessionUpdate === 'agent_thought_chunk'
+    ) {
+      const content = (otelUpdate as { content?: unknown }).content;
+      const text =
+        content && typeof content === 'object' && typeof (content as { text?: unknown }).text === 'string'
+          ? (content as { text: string }).text
+          : undefined;
+      otelChatFirstChunk(sessionId, text);
+    }
   }
 
   /** Forget a session's turn high-water mark (session deleted / disconnected). */

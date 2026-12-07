@@ -46,14 +46,42 @@ let tracer: Tracer | undefined;
 /** Per-extension-host client instance id (stable across sessions). */
 const CLIENT_ID = randomUUID().slice(0, 8);
 
+let otelUserId = 'zaedinzeng';
+
 /** Client attribution attrs stamped on every span this module emits. */
-const CLIENT_ATTRS: Record<string, string> = {
-  'client.name': 'vscode-acp',
-  'client.id': CLIENT_ID,
-  // Which editor host exports (VS Code and Cursor report the same client.name);
-  // distinguishes otherwise-identical spans in Langfuse.
-  'client.editor': clientEditorName(),
-};
+/**
+ * Client attribution + Langfuse queryable identity attrs stamped on EVERY span
+ * (docs checklist): client.*, user.id, version/release/environment.
+ */
+function clientAttrs(): Record<string, string | string[]> {
+  return {
+    'client.name': 'vscode-acp',
+    'client.id': CLIENT_ID,
+    // Which editor host exports (VS Code and Cursor report the same client.name);
+    // distinguishes otherwise-identical spans in Langfuse.
+    'client.editor': clientEditorName(),
+    'langfuse.user.id': otelUserId,
+    'langfuse.version': EMITTER_VERSION,
+    'langfuse.release': EMITTER_VERSION,
+    'langfuse.environment': EMITTER_ENV,
+    // Propagation (docs #propagating-attributes): tags on EVERY span, not just
+    // the root, so cross-observation filtering works.
+    'langfuse.trace.tags': ['client:vscode-acp'],
+  };
+}
+
+const EMITTER_VERSION = (() => {
+  try {
+    // out/utils/OtelTrace.js -> ../../package.json = extension root manifest
+    return String((require('../../package.json') as { version?: string }).version ?? '0');
+  } catch {
+    return '0';
+  }
+})();
+const EMITTER_ENV =
+  vscode.workspace.getConfiguration('acp').get<string>('otel.environment')?.trim() ||
+  process.env.OTEL_ENVIRONMENT?.trim() ||
+  'default';
 
 function clientEditorName(): string {
   try {
@@ -205,16 +233,121 @@ interface SessionTrace {
   turn?: Span;
   tools: Map<string, Span>;
   agentName?: string;
+  /** Model of the open turn (otelTurnStart), for the per-iteration chat spans. */
+  model?: string;
+  /** Open generation span of the current iteration (model "thinking" step). */
+  chat?: Span;
+  /** Iteration counter within the open turn (1-based). */
+  chatCount: number;
+  /** Deadline guard: force-end the live turn root if the turn never ends. */
+  turnWatchdog?: ReturnType<typeof setTimeout>;
+  /** Wall-clock of the first streamed chunk of the open iteration (TTFT). */
+  chatFirstChunkAt?: number;
+  /** Accumulated streamed text of the open iteration (Output panel). */
+  chatText?: string;
+  /** Accumulated streamed text of the whole turn (root Output panel). */
+  turnText?: string;
 }
 const registry = new Map<string, SessionTrace>();
 
 /** Langfuse Users page grouping key; overridable via `acp.otel.userId`. */
-let otelUserId = 'zaedinzeng';
 
 function startChild(parent: Span, name: string, attrs: Record<string, string>): Span {
   const ctx = trace.setSpan(ROOT_CONTEXT, parent);
   return tracer!.startSpan(name, { kind: SpanKind.INTERNAL, attributes: attrs }, ctx);
 }
+
+/**
+ * Open the generation span of the current iteration ("the model thinks").
+ *
+ * The IDE side never sees model calls (they happen in the CLI subprocess, whose
+ * proxy spans land on separate traces), so without these the turn graph shows
+ * tool-to-tool with no llm nodes in between. Boundaries are update-driven: open
+ * at turn start and after each terminal tool_call_update, closed at the next
+ * tool dispatch and at turn end. Metadata only — no content, no gate needed.
+ */
+function openChat(s: SessionTrace, sessionId: string): void {
+  if (!s.turn || !tracer) {
+    return;
+  }
+  s.chatCount += 1;
+  s.chatFirstChunkAt = undefined;
+  s.chatText = undefined;
+  s.chat = startChild(s.turn, `chat ${s.model ?? 'model'}`, {
+    'gen_ai.operation.name': 'chat',
+    'langfuse.observation.type': 'generation',
+    ...(s.model ? { 'gen_ai.request.model': s.model } : {}),
+    'acp.iteration': String(s.chatCount),
+    'langfuse.session.id': sessionId,
+    // The extension never sees the request payload, so there is no true input
+    // for this iteration; an empty array reads as "none recorded" instead of
+    // the viewer's "undefined".
+    'langfuse.observation.input': '[]',
+    ...clientAttrs(),
+  });
+}
+
+function closeChat(s: SessionTrace): void {
+  if (s.chat) {
+    // Time To First Token: the first streamed chunk the extension saw for this
+    // iteration (ACP agent_message_chunk / agent_thought_chunk). Langfuse's TTFT
+    // column = completion_start_time − span start.
+    if (s.chatFirstChunkAt !== undefined) {
+      s.chat.setAttribute(
+        'langfuse.observation.completion_start_time',
+        new Date(s.chatFirstChunkAt).toISOString(),
+      );
+      s.chatFirstChunkAt = undefined;
+    }
+    // Output panel: the streamed assistant text of this iteration (capped).
+    if (s.chatText) {
+      s.chat.setAttribute('langfuse.observation.output', capText(s.chatText, CHAT_OUTPUT_CAP));
+      s.turnText = `${s.turnText ?? ''}${s.chatText}`;
+      s.chatText = undefined;
+    }
+    s.chat.end();
+    s.chat = undefined;
+  }
+}
+
+/**
+ * Backfill the turn's model once it becomes known: the model list arrives
+ * asynchronously (SessionManager sets `session.models` after the adapter
+ * responds), often after turn start. Future chat spans get it, and the OPEN
+ * chat span's gen_ai.request.model is stamped so its Langfuse row shows the
+ * Provided Model Name instead of "—".
+ */
+export function otelSetTurnModel(sessionId: string, modelId: string | null | undefined): void {
+  const s = registry.get(sessionId);
+  const id = modelId?.trim();
+  if (!s || !id) {
+    return;
+  }
+  s.model = id;
+  s.chat?.setAttribute('gen_ai.request.model', id);
+}
+
+/**
+ * Stamp the first streamed chunk of the open iteration's chat span and
+ * accumulate its text for the Langfuse Output panel.
+ * Called from the session/update choke point on agent_message_chunk /
+ * agent_thought_chunk; the TTFT stamp is idempotent per iteration (only the
+ * first chunk counts), the text accumulates up to the cap.
+ */
+export function otelChatFirstChunk(sessionId: string, text?: string): void {
+  const s = registry.get(sessionId);
+  if (!s?.chat) {
+    return;
+  }
+  if (s.chatFirstChunkAt === undefined) {
+    s.chatFirstChunkAt = Date.now();
+  }
+  if (text) {
+    s.chatText = `${s.chatText ?? ''}${text}`.slice(0, CHAT_OUTPUT_CAP);
+  }
+}
+
+const CHAT_OUTPUT_CAP = 16384;
 
 export function otelSessionStart(sessionId: string, agentName: string, _cwd: string): void {
   // No span here on purpose. Langfuse v4 derives trace-level metadata (name,
@@ -227,7 +360,7 @@ export function otelSessionStart(sessionId: string, agentName: string, _cwd: str
   // The registry entry is the cross-reload correlation key holder.
   otelUserId =
     vscode.workspace.getConfiguration('acp').get<string>('otel.userId')?.trim() || 'zaedinzeng';
-  registry.set(sessionId, { tools: new Map(), agentName });
+  registry.set(sessionId, { tools: new Map(), agentName, chatCount: 0 });
 }
 
 export function otelTurnStart(sessionId: string, text: string, modelId?: string): void {
@@ -235,6 +368,12 @@ export function otelTurnStart(sessionId: string, text: string, modelId?: string)
   if (!s || !ensureInit()) {
     return;
   }
+  // Flat-table Trace Name: v4 derives nothing for an AGENT-type root on its
+  // own, so without this the Traces table shows "—" for every turn trace.
+  // Stable operation identity (OTel GenAI semconv: invoke_agent {agent.name};
+  // Langfuse: keep dynamic values out of names) — the prompt goes in the
+  // Input panel, not in the name.
+  const stableName = `invoke_agent ${s.agentName ?? 'agent'}`;
   const attrs: Record<string, string | string[]> = {
     'gen_ai.operation.name': 'invoke_agent',
     'acp.prompt_preview': text.slice(0, 120),
@@ -246,7 +385,8 @@ export function otelTurnStart(sessionId: string, text: string, modelId?: string)
     // page grouping key.
     'langfuse.trace.tags': ['client:vscode-acp', `agent:${s.agentName ?? 'unknown'}`],
     'langfuse.user.id': otelUserId,
-    ...CLIENT_ATTRS,
+    'langfuse.trace.name': stableName,
+    ...clientAttrs(),
   };
   if (modelId) {
     attrs['acp.model'] = modelId;
@@ -260,20 +400,44 @@ export function otelTurnStart(sessionId: string, text: string, modelId?: string)
   // dangled under a parent absent from the trace. An ended parent is valid
   // OTel: children nest under it regardless. Turn duration shows as the
   // trace span (header start → last child end).
-  s.turn = tracer!.startSpan(`invoke_agent ${text.slice(0, 60).trim()}`, {
+  s.turn = tracer!.startSpan(stableName, {
     kind: SpanKind.INTERNAL,
     attributes: {
       ...attrs,
       // Langfuse trace Input panel: the prompt that opened this turn.
-      'langfuse.observation.input': capJson(text.slice(0, 2000), PHASE_CONTENT_CAP),
+      'langfuse.observation.input': capText(text.slice(0, 2000), PHASE_CONTENT_CAP),
     },
   });
-  s.turn.end();
+  // The root lives for the WHOLE turn now: gen_ai.invoke_agent.duration is
+  // meant to measure the whole invocation (OTel GenAI semconv), and the graph
+  // reads "last call -> end" only when the root outlives its children. The old
+  // header-root ended here because a sendPrompt promise that never settles
+  // skips its finally and would leave the root unended -> never exported; the
+  // watchdog below is the guarantee that replaces that workaround.
+  s.turnWatchdog = setTimeout(() => {
+    const cur = registry.get(sessionId);
+    if (cur?.turn) {
+      cur.turn.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: 'turn root watchdog: still open after deadline',
+      });
+      cur.turn.end();
+      cur.turn = undefined;
+      cur.turnWatchdog = undefined;
+    }
+  }, TURN_ROOT_WATCHDOG_MS);
   // A new turn supersedes leftover tool entries from an abandoned turn.
   for (const orphan of s.tools.values()) {
     orphan.end();
   }
   s.tools.clear();
+  // First iteration of this turn opens now; later ones open after each
+  // terminal tool_call_update (see otelSessionUpdate).
+  s.model = modelId;
+  closeChat(s);
+  s.chatCount = 0;
+  s.turnText = undefined;
+  openChat(s, sessionId);
 }
 
 export function otelTurnEnd(sessionId: string, failed: boolean): void {
@@ -281,9 +445,19 @@ export function otelTurnEnd(sessionId: string, failed: boolean): void {
   if (!s || !s.turn) {
     return;
   }
+  if (s.turnWatchdog) {
+    clearTimeout(s.turnWatchdog);
+    s.turnWatchdog = undefined;
+  }
   if (failed) {
     s.turn.setStatus({ code: SpanStatusCode.ERROR, message: 'prompt turn failed' });
   }
+  // Root Output panel: the whole turn's streamed text (raw).
+  if (s.turnText) {
+    s.turn.setAttribute('langfuse.observation.output', capText(s.turnText, CHAT_OUTPUT_CAP));
+    s.turnText = undefined;
+  }
+  closeChat(s);
   s.turn.end();
   s.turn = undefined;
 }
@@ -308,7 +482,28 @@ function capJson(value: unknown, max: number): string {
   return `${text.slice(0, max)}…(truncated ${text.length - max} chars)`;
 }
 
+/** Raw-text cap for Langfuse Input/Output panels: plain text goes in as-is.
+ *  JSON-encoding a plain string makes the viewer show escape quotes, and an
+ *  empty string renders as "undefined" in the preview — never send either. */
+function capIo(value: unknown, max: number): string {
+  // Plain strings go in raw (JSON-encoding them shows escape quotes in the
+  // viewer); structured values keep the single JSON encoding.
+  return typeof value === 'string' ? capText(value, max) : capJson(value, max);
+}
+
+function capText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, max)}…(truncated ${text.length - max} chars)`;
+}
+
 const TOOL_CONTENT_CAP = 4096;
+/**
+ * Deadline for the live turn root: whatever happens (sendPrompt promise that
+ * never settles, lost turn-end event), the root is force-ended this long after
+ * turn start so it still exports. Children export independently, so a truncated
+ * root only shortens the trace-duration metric, it never orphans spans.
+ */
+const TURN_ROOT_WATCHDOG_MS = 30 * 60 * 1000;
 const PHASE_CONTENT_CAP = 16384;
 
 export function otelToolStart(sessionId: string, toolCallId: string, title: string, rawInput?: unknown): void {
@@ -323,7 +518,7 @@ export function otelToolStart(sessionId: string, toolCallId: string, title: stri
     'gen_ai.tool.call.id': toolCallId,
     'acp.session_id': sessionId,
     'langfuse.session.id': sessionId,
-    ...CLIENT_ATTRS,
+    ...clientAttrs(),
   };
   if (rawInput !== undefined) {
     // Opt-in content discipline (gen_ai conventions): preview only, not the body.
@@ -384,7 +579,13 @@ export function otelPhaseStart(
   // prompt construction, after turn start); without a turn there is no tree
   // to attach to, so skip rather than mint a nameless rootless trace.
   if (!s?.turn) return undefined;
-  return startChild(s.turn, name, { 'langfuse.session.id': sessionId, ...CLIENT_ATTRS, ...attrs });
+  // memory.recall 是纯检索步骤（只查数据不改状态）→ Langfuse retriever 型
+  // （docs "Available Types"）。收在这里而不是调用点：单一来源，测试直接覆盖。
+  const phaseAttrs: Record<string, string> =
+    name === 'memory.recall' && !('langfuse.observation.type' in attrs)
+      ? { ...attrs, 'langfuse.observation.type': 'retriever' }
+      : attrs;
+  return startChild(s.turn, name, { 'langfuse.session.id': sessionId, ...clientAttrs(), ...phaseAttrs });
 }
 
 /**
@@ -402,8 +603,8 @@ export function otelPhaseEnd(
   if (!span) return;
   if (io) {
     const content: Record<string, string> = {};
-    if (io.input !== undefined) content['langfuse.observation.input'] = capJson(io.input, PHASE_CONTENT_CAP);
-    if (io.output !== undefined) content['langfuse.observation.output'] = capJson(io.output, PHASE_CONTENT_CAP);
+    if (io.input !== undefined) content['langfuse.observation.input'] = capIo(io.input, PHASE_CONTENT_CAP);
+    if (io.output !== undefined) content['langfuse.observation.output'] = capIo(io.output, PHASE_CONTENT_CAP);
     if (Object.keys(content).length > 0) span.setAttributes(content);
   }
   if (attrs) span.setAttributes(attrs);
@@ -438,6 +639,11 @@ export function otelSessionUpdate(sessionId: string, update: OtelToolUpdate | un
   }
   const id = update.toolCallId ?? '';
   if (update.sessionUpdate === 'tool_call') {
+    // The iteration ended where the tool dispatch begins.
+    const s = registry.get(sessionId);
+    if (s) {
+      closeChat(s);
+    }
     otelToolStart(sessionId, id, update.title || 'tool', update.rawInput);
   } else if (update.sessionUpdate !== 'tool_call_update') {
     return;
@@ -445,6 +651,11 @@ export function otelSessionUpdate(sessionId: string, update: OtelToolUpdate | un
   if (update.status === 'completed' || update.status === 'failed') {
     // Many tools report results in ACP content blocks, not rawOutput.
     otelToolEnd(sessionId, id, update.status === 'failed', update.rawOutput ?? update.content);
+    // The model thinks again for the next iteration.
+    const s = registry.get(sessionId);
+    if (s?.turn) {
+      openChat(s, sessionId);
+    }
   }
 }
 
@@ -454,6 +665,11 @@ export function otelSessionEnd(sessionId: string): void {
     return;
   }
   registry.delete(sessionId);
+  if (s.turnWatchdog) {
+    clearTimeout(s.turnWatchdog);
+    s.turnWatchdog = undefined;
+  }
+  closeChat(s);
   for (const open of s.tools.values()) {
     open.end();
   }
