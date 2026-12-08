@@ -680,6 +680,68 @@ export function activate(context: vscode.ExtensionContext): void {
 
   // --- Commands ---
 
+  // Shared restore path: connect to `restoreAgent` and load `restoreSessionId`
+  // (ACP session/load, falling back to resume/connect). Used by the connectAgent
+  // command and by the startup auto-resume below; joinOrRunSessionOpen dedupes
+  // parallel triggers (double click, auto-resume + click) so a session cannot
+  // be restored twice.
+  const restoreAgentSession = async (
+    restoreAgent: string,
+    restoreSessionId: string,
+  ): Promise<void> => {
+    try {
+      await joinOrRunSessionOpen(
+        sessionConnectRestoreKey(restoreAgent),
+        `Restoring ${restoreAgent} session...`,
+        async () => {
+          const currentAgent = sessionManager.getActiveAgentName();
+          if (currentAgent && currentAgent !== restoreAgent) {
+            sessionManager.cancelInFlightSessionLoads();
+            clearSessionOpenInFlight();
+          }
+          sessionManager.cancelInFlightSessionLoadsUnless(restoreAgent, restoreSessionId);
+          if (currentAgent && currentAgent !== restoreAgent && chatWebviewProvider.hasChatContent) {
+            const choice = await vscode.window.showWarningMessage(
+              `Switch to ${restoreAgent}? This will disconnect ${currentAgent} and clear the chat history.`,
+              'Switch Agent',
+              'Cancel',
+            );
+            if (choice !== 'Switch Agent') {
+              throw new Error('Connect cancelled');
+            }
+            chatWebviewProvider.clearChat(false);
+          }
+          // Spawn/connect the agent process only — do NOT create a throwaway
+          // session via connectToAgent. That temp session fires
+          // active-session-changed, re-seeds lastConnectedSessionId, and can
+          // cancel the real session/load on a second resume click.
+          await sessionManager.ensureConnected(restoreAgent);
+          const caps = sessionManager.getCachedCapabilities(restoreAgent);
+          if (caps?.load) {
+            try {
+              await sessionManager.loadSession(restoreAgent, restoreSessionId);
+            } catch (e: any) {
+              if (isSessionLoadCancelledError(e)) {
+                return;
+              }
+              log(`Failed to restore session ${restoreSessionId}: ${e?.message || e}`);
+            }
+          } else if (caps?.resume) {
+            await sessionManager.resumeSession(restoreAgent, restoreSessionId);
+          } else {
+            await sessionManager.connectToAgent(restoreAgent);
+          }
+        },
+      );
+    } catch (e: any) {
+      if (isSessionLoadCancelledError(e) || e?.message === 'Connect cancelled') {
+        return;
+      }
+      logError('Failed to connect to agent', e);
+      vscode.window.showErrorMessage(`Failed to connect: ${e.message}`);
+    }
+  };
+
   // Connect to Agent (primary action — inline icon in tree or pick from list)
   const connectAgentCmd = vscode.commands.registerCommand(
     'acp.connectAgent',
@@ -704,59 +766,7 @@ export function activate(context: vscode.ExtensionContext): void {
         sessionId = context.workspaceState.get<string>('acp.lastConnectedSessionId') || undefined;
       }
       if (agentName && sessionId) {
-        const restoreAgent = agentName;
-        const restoreSessionId = sessionId;
-        try {
-          await joinOrRunSessionOpen(
-            sessionConnectRestoreKey(restoreAgent),
-            `Restoring ${restoreAgent} session...`,
-            async () => {
-              const currentAgent = sessionManager.getActiveAgentName();
-              if (currentAgent && currentAgent !== restoreAgent) {
-                sessionManager.cancelInFlightSessionLoads();
-                clearSessionOpenInFlight();
-              }
-              sessionManager.cancelInFlightSessionLoadsUnless(restoreAgent, restoreSessionId);
-              if (currentAgent && currentAgent !== restoreAgent && chatWebviewProvider.hasChatContent) {
-                const choice = await vscode.window.showWarningMessage(
-                  `Switch to ${restoreAgent}? This will disconnect ${currentAgent} and clear the chat history.`,
-                  'Switch Agent',
-                  'Cancel',
-                );
-                if (choice !== 'Switch Agent') {
-                  throw new Error('Connect cancelled');
-                }
-                chatWebviewProvider.clearChat(false);
-              }
-              // Spawn/connect the agent process only — do NOT create a throwaway
-              // session via connectToAgent. That temp session fires
-              // active-session-changed, re-seeds lastConnectedSessionId, and can
-              // cancel the real session/load on a second resume click.
-              await sessionManager.ensureConnected(restoreAgent);
-              const caps = sessionManager.getCachedCapabilities(restoreAgent);
-              if (caps?.load) {
-                try {
-                  await sessionManager.loadSession(restoreAgent, restoreSessionId);
-                } catch (e: any) {
-                  if (isSessionLoadCancelledError(e)) {
-                    return;
-                  }
-                  log(`Failed to restore session ${restoreSessionId}: ${e?.message || e}`);
-                }
-              } else if (caps?.resume) {
-                await sessionManager.resumeSession(restoreAgent, restoreSessionId);
-              } else {
-                await sessionManager.connectToAgent(restoreAgent);
-              }
-            },
-          );
-        } catch (e: any) {
-          if (isSessionLoadCancelledError(e) || e?.message === 'Connect cancelled') {
-            return;
-          }
-          logError('Failed to connect to agent', e);
-          vscode.window.showErrorMessage(`Failed to connect: ${e.message}`);
-        }
+        await restoreAgentSession(agentName, sessionId);
         return;
       }
 
@@ -815,6 +825,39 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     },
   );
+
+  // Startup auto-resume: reuse the previous ACP session instead of minting a
+  // new one. A new session id means a new claude sid downstream, which forces
+  // a full strata prefill on the first prompt after an editor restart. Opt out
+  // with acp.session.autoResumeOnStartup=false. The notification's escape
+  // cancels the in-flight load and starts a fresh conversation instead.
+  void (async () => {
+    const autoResume = vscode.workspace
+      .getConfiguration('acp')
+      .get<boolean>('session.autoResumeOnStartup', true);
+    if (!autoResume) {
+      return;
+    }
+    const agentName = context.workspaceState.get<string>('acp.lastConnectedAgent');
+    const sessionId = context.workspaceState.get<string>('acp.lastConnectedSessionId');
+    if (!agentName || !sessionId) {
+      return;
+    }
+    const caps = sessionManager.getCachedCapabilities(agentName);
+    if (!caps?.load && !caps?.resume) {
+      return;
+    }
+    log(`Auto-resuming ${agentName} session ${sessionId} on startup`);
+    void restoreAgentSession(agentName, sessionId);
+    const choice = await vscode.window.showInformationMessage(
+      `Resuming last ${agentName} session…`,
+      'Start new conversation',
+    );
+    if (choice === 'Start new conversation') {
+      sessionManager.cancelInFlightSessionLoads();
+      await vscode.commands.executeCommand('acp.newConversation');
+    }
+  })();
 
   // New Conversation (disconnect + clear chat + reconnect same agent)
   const newConversationCmd = vscode.commands.registerCommand('acp.newConversation', async () => {

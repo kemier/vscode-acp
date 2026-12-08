@@ -491,6 +491,11 @@
           "default": true,
           "description": "Watch ~/.cursor/acp-debug/compaction-events.jsonl (from the preCompact hook) and reset memory-inject gates when Cursor auto-compacts. Install the hook with scripts/install-precompact-hook.ps1 or .sh."
         },
+        "acp.session.autoResumeOnStartup": {
+          "type": "boolean",
+          "default": true,
+          "description": "On window startup, restore the previous ACP session (session/load) instead of minting a new one. A new session id forces a new downstream agent session and a full context prefill on the first prompt. A 'Start new conversation' escape is offered while restoring."
+        },
         "acp.autoSteerQueuedMessages": {
           "type": "boolean",
           "default": true,
