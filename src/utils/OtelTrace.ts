@@ -482,6 +482,11 @@ export function otelTurnEnd(sessionId: string, failed: boolean): void {
     s.turn.setAttribute('langfuse.observation.output', capText(s.turnText, CHAT_OUTPUT_CAP));
     s.turnText = undefined;
   }
+  // A compaction that never saw its completion frame (client died mid-notice)
+  // would leave an unended span that never exports; close it stats-only.
+  if (pendingCompactions.has(sessionId)) {
+    otelCompactionEnd(sessionId, { extraAttrs: { 'compact.summary': 'missing' } });
+  }
   closeChat(s);
   s.turn.end();
   s.turn = undefined;
@@ -651,6 +656,18 @@ export interface OtelToolUpdate {
   rawOutput?: unknown;
   /** ACP content blocks — many tools report results here, not in rawOutput. */
   content?: unknown;
+  /**
+   * ACP _meta passthrough. The compaction lifecycle is identified by
+   * `_meta.contextCompaction`; adapters attach trigger/token/summary stats
+   * alongside it (see otelCompactionStart/End).
+   */
+  _meta?: {
+    contextCompaction?: boolean;
+    compactTrigger?: string;
+    compactPreTokens?: number;
+    compactPostTokens?: number;
+    compactSummary?: string;
+  };
 }
 
 /**
@@ -662,11 +679,83 @@ export interface OtelToolUpdate {
  * the span — an `in_progress` update is not the end of the tool — and a
  * `tool_call` that already arrives terminal opens and closes its span at once.
  */
+/**
+ * Compaction lifecycle as graph nodes: one 'compact' span per compaction
+ * (manual /compact or engine auto-compact), started on the compaction signal
+ * and ended at completion with the post-compaction summary as
+ * observation.output — the evaluable artifact (pre-compact stats live in the
+ * span attributes + Input panel). pendingCompactions tracks the open compaction
+ * per session; otelTurnEnd force-closes leftovers so a span is never left
+ * unended (an unended span never exports).
+ */
+const pendingCompactions = new Map<string, { span: Span | undefined; statsText: string }>();
+
+function compactionStatsText(stats: Record<string, string> | undefined): string {
+  if (!stats || Object.keys(stats).length === 0) return '';
+  return Object.entries(stats)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(', ');
+}
+
+function compactionStatsFromMeta(
+  meta: NonNullable<OtelToolUpdate['_meta']>,
+): Record<string, string> {
+  const stats: Record<string, string> = {};
+  if (meta.compactTrigger) stats['compact.trigger'] = meta.compactTrigger;
+  if (meta.compactPreTokens !== undefined) stats['compact.pre_tokens'] = String(meta.compactPreTokens);
+  if (meta.compactPostTokens !== undefined) stats['compact.post_tokens'] = String(meta.compactPostTokens);
+  return stats;
+}
+
+export function otelCompactionStart(sessionId: string, stats?: Record<string, string>): void {
+  if (pendingCompactions.has(sessionId)) return;
+  const span = otelPhaseStart(sessionId, 'compact', {
+    'langfuse.observation.type': 'span',
+    ...(stats ?? {}),
+  });
+  pendingCompactions.set(sessionId, { span, statsText: compactionStatsText(stats) });
+}
+
+export function otelCompactionEnd(
+  sessionId: string,
+  opts?: { summaryText?: string; failed?: boolean; extraAttrs?: Record<string, string> },
+): void {
+  const pending = pendingCompactions.get(sessionId);
+  pendingCompactions.delete(sessionId);
+  // Stray completion without a start signal (agents whose compaction surfaces
+  // no start frame): mint a self-contained span so the node still shows up.
+  const span =
+    pending?.span ??
+    otelPhaseStart(sessionId, 'compact', {
+      'langfuse.observation.type': 'span',
+      ...(opts?.extraAttrs ?? {}),
+    });
+  otelPhaseEnd(span, !!opts?.failed, opts?.extraAttrs, {
+    input: pending?.statsText || undefined,
+    output: opts?.summaryText,
+  });
+}
+
 export function otelSessionUpdate(sessionId: string, update: OtelToolUpdate | undefined): void {
   if (!update || !tracer) {
     return;
   }
   const id = update.toolCallId ?? '';
+  // Compaction lifecycle (_meta.contextCompaction): the compact tool_call is
+  // NOT a tool span — it is its own graph node. Routing here gives every
+  // adapter that tags its compact call (claude-code-acp, kiro, pi) the node
+  // without touching the tool-span logic below.
+  const cmeta = update._meta;
+  if (cmeta?.contextCompaction) {
+    if (update.sessionUpdate === 'tool_call' || update.status === 'in_progress') {
+      otelCompactionStart(sessionId, compactionStatsFromMeta(cmeta));
+    } else if (update.status === 'completed') {
+      otelCompactionEnd(sessionId, { summaryText: cmeta.compactSummary });
+    } else if (update.status === 'failed') {
+      otelCompactionEnd(sessionId, { failed: true });
+    }
+    return;
+  }
   if (update.sessionUpdate === 'tool_call') {
     // The iteration ended where the tool dispatch begins.
     const s = registry.get(sessionId);

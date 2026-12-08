@@ -446,3 +446,103 @@ suite('OTel: live turn root for the whole turn', () => {
     assert.strictEqual(roots().length, 1, 'turn end exports the root');
   });
 });
+
+suite('OTel: compaction becomes a compact graph node', () => {
+  let exporter: InMemorySpanExporter;
+  let handler: SessionUpdateHandler;
+
+  setup(() => {
+    exporter = new InMemorySpanExporter();
+    initOtelForTesting(exporter);
+    handler = new SessionUpdateHandler();
+    otelSessionStart('s-c', 'Claude Code', '/workspace/app');
+    otelTurnStart('s-c', '/compact', 'claude-x');
+  });
+
+  teardown(async () => {
+    await otelShutdown();
+  });
+
+  const compacts = () => exporter.getFinishedSpans().filter((s) => s.name === 'compact');
+
+  test('tool_call + completed yields one compact node carrying the summary', () => {
+    handler.handleUpdate(
+      frame('s-c', {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'c1',
+        title: 'Context compacting',
+        status: 'in_progress',
+        _meta: { contextCompaction: true, compactTrigger: 'manual', compactPreTokens: 100000 },
+      }),
+    );
+    handler.handleUpdate(
+      frame('s-c', {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'c1',
+        status: 'completed',
+        _meta: { contextCompaction: true, compactSummary: 'the post-compact summary' },
+      }),
+    );
+    assert.strictEqual(compacts().length, 1, 'exactly one compact node');
+    const [span] = compacts();
+    assert.strictEqual(span.attributes['langfuse.observation.output'], 'the post-compact summary');
+    assert.strictEqual(span.attributes['compact.trigger'], 'manual');
+    assert.strictEqual(span.attributes['compact.pre_tokens'], '100000');
+    assert.strictEqual(
+      exporter.getFinishedSpans().filter((s) => s.name === 'execute_tool Context compacting').length,
+      0,
+      'the compact call is not also a tool span',
+    );
+  });
+
+  test('a stray completed without a start frame still yields a node', () => {
+    handler.handleUpdate(
+      frame('s-c', {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'c2',
+        status: 'completed',
+        _meta: { contextCompaction: true, compactSummary: 'summary only' },
+      }),
+    );
+    assert.strictEqual(compacts().length, 1);
+    assert.strictEqual(compacts()[0].attributes['langfuse.observation.output'], 'summary only');
+  });
+
+  test('a failed compaction marks the node ERROR', () => {
+    handler.handleUpdate(
+      frame('s-c', {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'c3',
+        title: 'Context compacting',
+        status: 'in_progress',
+        _meta: { contextCompaction: true },
+      }),
+    );
+    handler.handleUpdate(
+      frame('s-c', {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'c3',
+        status: 'failed',
+        _meta: { contextCompaction: true },
+      }),
+    );
+    assert.strictEqual(compacts().length, 1);
+    assert.strictEqual(compacts()[0].status.code, SpanStatusCode.ERROR);
+  });
+
+  test('turn end force-closes a compaction that never completed', () => {
+    handler.handleUpdate(
+      frame('s-c', {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'c4',
+        title: 'Context compacting',
+        status: 'in_progress',
+        _meta: { contextCompaction: true, compactTrigger: 'auto' },
+      }),
+    );
+    assert.strictEqual(compacts().length, 0, 'open compaction is not exported yet');
+    otelTurnEnd('s-c', false);
+    assert.strictEqual(compacts().length, 1, 'turn end exports the leftover compaction');
+    assert.strictEqual(compacts()[0].attributes['compact.summary'], 'missing');
+  });
+});

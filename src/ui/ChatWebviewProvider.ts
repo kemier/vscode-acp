@@ -16,6 +16,7 @@ import {
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import { otelCompactionEnd } from '../utils/OtelTrace';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { SessionManager } from '../core/SessionManager';
@@ -1503,10 +1504,20 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
           // session — the next real prompt will do a full re-inject (persona
           // + scenes + <available_skills>) instead of being gated to l1-only.
           if (message.sessionId || this.sessionManager.getActiveSessionId()) {
+            const compactionSessionId =
+              (message.sessionId as string) || this.sessionManager.getActiveSessionId()!;
             this.sessionManager.onContextCompacted(
-              (message.sessionId as string) || this.sessionManager.getActiveSessionId()!,
+              compactionSessionId,
               typeof message.summaryText === 'string' ? message.summaryText : undefined,
             );
+            // Close the 'compact' graph node opened at the compaction signal
+            // (preCompact hook / _meta.contextCompaction tool_call) with the
+            // post-compaction summary as observation.output. Idempotent: the
+            // _meta.contextCompaction completed path may have closed it first.
+            otelCompactionEnd(compactionSessionId, {
+              summaryText:
+                typeof message.summaryText === 'string' ? message.summaryText : undefined,
+            });
             if (DEBUG) {
               log(
                 `[MEM-CACHE] compaction completed → reset memory-inject gates for ` +

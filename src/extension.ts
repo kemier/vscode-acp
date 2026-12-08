@@ -59,7 +59,7 @@ import {
   getStructuredTraffic,
 } from './utils/Logger';
 import { initTelemetry, sendEvent } from './utils/TelemetryManager';
-import { otelShutdown } from './utils/OtelTrace';
+import { otelShutdown, otelCompactionStart } from './utils/OtelTrace';
 import { CompactionHookWatcher } from './core/CompactionHookWatcher';
 import { summarizeSession } from './core/SessionSummarizer';
 import { readSessionSummarySettings } from './core/SessionSummaryConfig';
@@ -176,6 +176,17 @@ export function activate(context: vscode.ExtensionContext): void {
           `[COMPACT-HOOK] preCompact → session=${sessionId.slice(0, 8)} ` +
             `trigger=${event.trigger ?? 'n/a'} usage=${event.context_usage_percent ?? 'n/a'}%`,
         );
+        // Graph node for the compaction itself: stats now, summary text arrives
+        // later via the webview compactionCompleted message (otelCompactionEnd).
+        otelCompactionStart(sessionId, {
+          'compact.trigger': String(event.trigger ?? 'unknown'),
+          ...(event.context_usage_percent != null
+            ? { 'compact.context_usage_percent': String(event.context_usage_percent) }
+            : {}),
+          ...(event.messages_to_compact != null
+            ? { 'compact.messages_to_compact': String(event.messages_to_compact) }
+            : {}),
+        });
         sessionManager.onContextCompacted(sessionId);
       },
       (event) => {
