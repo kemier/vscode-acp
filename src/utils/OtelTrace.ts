@@ -29,10 +29,21 @@
  * — a failed turn (upstream 503/transport) marks the turn span; a failed tool
  * marks its execute_tool span.
  */
-import { trace, ROOT_CONTEXT, Span, SpanKind, SpanStatusCode, Tracer } from '@opentelemetry/api';
+import {
+  context,
+  trace,
+  ROOT_CONTEXT,
+  Span,
+  SpanKind,
+  SpanStatusCode,
+  Tracer,
+  type Context,
+  type ContextManager,
+} from '@opentelemetry/api';
 import { BasicTracerProvider, SimpleSpanProcessor, type SpanExporter } from '@opentelemetry/sdk-trace-base';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
 import { resourceFromAttributes } from '@opentelemetry/resources';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -184,7 +195,47 @@ function resolveLangfuseCreds(): { publicKey: string; secretKey: string; host: s
   };
 }
 
+/**
+ * Minimal AsyncLocalStorage-backed context manager (same shape as
+ * @opentelemetry/context-async-hooks, without the dependency). Without a
+ * registered manager every context.active() in the extension host is
+ * ROOT_CONTEXT, so ambient propagation silently no-ops — e.g.
+ * MemoryHttpClient.withTraceparent never finds the turn span and memory
+ * recall/capture calls reach the gateway without a traceparent, leaving
+ * their spans as orphan roots instead of nesting under the turn trace.
+ */
+const otelContextStorage = new AsyncLocalStorage<Context>();
+
+class NodeContextManager implements ContextManager {
+  active(): Context {
+    return otelContextStorage.getStore() ?? ROOT_CONTEXT;
+  }
+  with<A extends unknown[], F extends (...args: A) => ReturnType<F>>(
+    ctx: Context,
+    fn: F,
+    thisArg?: ThisParameterType<F>,
+    ...args: A
+  ): ReturnType<F> {
+    void thisArg;
+    return otelContextStorage.run(ctx, fn, ...args) as ReturnType<F>;
+  }
+  bind<T>(ctx: Context, target: T): T {
+    if (typeof target !== 'function') {
+      return target;
+    }
+    const fn = target as unknown as (...args: unknown[]) => unknown;
+    return ((...args: unknown[]) => otelContextStorage.run(ctx, fn, ...args)) as unknown as T;
+  }
+  enable(): this {
+    return this;
+  }
+  disable(): this {
+    return this;
+  }
+}
+
 function install(exporter: SpanExporter): void {
+  context.setGlobalContextManager(new NodeContextManager());
   provider = new BasicTracerProvider({
     // Without this the viewer groups our spans under the extension-host
     // executable path (defaultServiceName() = unknown_service:<argv0>).
@@ -386,6 +437,34 @@ export function otelSessionStart(sessionId: string, agentName: string, _cwd: str
   otelUserId =
     vscode.workspace.getConfiguration('acp').get<string>('otel.userId')?.trim() || 'zaedinzeng';
   registry.set(sessionId, { tools: new Map(), agentName, chatCount: 0 });
+}
+
+/**
+ * Ambient context with the current turn's root span active — undefined when
+ * tracing is off or no turn span exists. Wrap memory recall/capture (and the
+ * agent prompt stream) in it so MemoryHttpClient.withTraceparent picks the
+ * turn's span context up: gateway-side embedding/L1 spans then nest under
+ * the turn trace instead of appearing as standalone roots.
+ */
+export function otelTurnContext(sessionId: string): Context | undefined {
+  const s = registry.get(sessionId);
+  if (!s?.turn || !tracer) {
+    return undefined;
+  }
+  return trace.setSpan(ROOT_CONTEXT, s.turn);
+}
+
+/** Run fn inside the turn's context when one exists; otherwise run it directly. */
+export function runWithTurnContext<T>(sessionId: string, fn: () => T): T {
+  const ctx = otelTurnContext(sessionId);
+  return ctx ? context.with(ctx, fn) : fn();
+}
+
+/** Run fn inside an already-captured context (capture path: the turn span may
+ *  have ended by the time the capture fires — an ended span is still a valid
+ *  parent, children nest under it regardless). */
+export function runWithContext<T>(ctx: Context | undefined, fn: () => T): T {
+  return ctx ? context.with(ctx, fn) : fn();
 }
 
 export function otelTurnStart(sessionId: string, text: string, modelId?: string): void {

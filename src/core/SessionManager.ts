@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { EventEmitter } from 'node:events';
-import { otelSessionStart, otelTurnStart, otelTurnEnd, otelSessionEnd, otelSetTurnModel } from '../utils/OtelTrace';
+import { otelSessionStart, otelTurnStart, otelTurnEnd, otelSessionEnd, otelSetTurnModel, otelTurnContext, runWithTurnContext, runWithContext } from '../utils/OtelTrace';
 
 import type {
   NewSessionResponse,
@@ -1053,10 +1053,16 @@ export class SessionManager extends EventEmitter {
     if (memDebug) {
       log(`Memory inject: recall dispatch @+${(performance.now() - sendT0).toFixed(1)}ms (session=${sessionId})`);
     }
+    // Start the turn's trace root BEFORE the memory recall so the recall (and
+    // the prompt stream below) can run inside its context — that is what nests
+    // the gateway-side embedding / L1-extraction spans under the turn trace in
+    // Langfuse instead of leaving them as standalone roots.
+    otelTurnStart(sessionId, text, session.models?.currentModelId);
     let pendingL1Blocks: ContentBlock[] = [];
     if (memoryInjectMode !== 'none' && this.memoryProvider) {
       try {
-        const memoryBlocks = await this.memoryProvider.buildRecallBlocks({
+        const memoryProvider = this.memoryProvider;
+        const memoryBlocks = await runWithTurnContext(sessionId, () => memoryProvider.buildRecallBlocks({
           sessionId,
           agentName: session.agentName,
           query: text,
@@ -1071,7 +1077,7 @@ export class SessionManager extends EventEmitter {
                 includeSkills: shouldInjectSkillsForMode(memoryInjectMode),
               }
             : {}),
-        });
+        }));
         if (memDebug) {
           log(
             `Memory inject: recall resolved @+${(performance.now() - sendT0).toFixed(1)}ms ` +
@@ -1236,12 +1242,16 @@ export class SessionManager extends EventEmitter {
     // error) was still captured — a user message paired with empty or half-streamed
     // assistant text, once per retry.
     let turnFailed = false;
-    otelTurnStart(sessionId, text, session.models?.currentModelId);
     try {
-      const response = await connInfo.connection.prompt({
-        sessionId,
-        prompt,
-      });
+      // Run the whole prompt stream inside the turn's context so tool-driven
+      // memory calls (and anything else spawned here) inherit the turn's
+      // traceparent. otelTurnStart already ran before the recall dispatch.
+      const response = await runWithTurnContext(sessionId, () =>
+        connInfo.connection.prompt({
+          sessionId,
+          prompt,
+        }),
+      );
 
       if (memDebug) {
         log(
@@ -1255,6 +1265,10 @@ export class SessionManager extends EventEmitter {
       turnFailed = true;
       throw err;
     } finally {
+      // Capture the turn context BEFORE otelTurnEnd clears it — the ended span
+      // remains a valid parent, so the capture's gateway calls still nest
+      // under the turn trace.
+      const captureTurnContext = otelTurnContext(sessionId);
       otelTurnEnd(sessionId, turnFailed);
       this.inFlightPromptSessions.delete(sessionId);
       if (DEBUG_LIVE) {
@@ -1268,7 +1282,10 @@ export class SessionManager extends EventEmitter {
           // exchange is worth remembering; only an outright failure is discarded.
           this.memoryProvider.discardTurn(sessionId);
         } else {
-          void this.memoryProvider.endTurn(sessionId).catch((e) => logError('Memory capture failed', e));
+          const memoryProvider = this.memoryProvider;
+          void runWithContext(captureTurnContext, () =>
+            memoryProvider.endTurn(sessionId),
+          ).catch((e) => logError('Memory capture failed', e));
         }
       }
     }
