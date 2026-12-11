@@ -7,6 +7,7 @@
  * 各自演化，互不牵制）。
  */
 import { randomUUID } from 'node:crypto';
+import { context, trace } from '@opentelemetry/api';
 
 export const CLIENT_INSTANCE_ID = randomUUID().slice(0, 8);
 
@@ -17,5 +18,40 @@ export function clientAttributionHeaders(): Record<string, string> {
   return {
     'X-Client-Name': CLIENT_NAME,
     'X-Client-Id': CLIENT_INSTANCE_ID,
+  };
+}
+
+/**
+ * 当前 OTel context 的 W3C `traceparent`（没有活动 span 时为空）。
+ *
+ * 直连 proxy（:8317）的 fetch 都应带上它：否则 proxy 每次请求都开一条新 trace，
+ * 在 Langfuse 里表现为一排没有父节点的孤根（summarize-session、fork 的摘要调用
+ * 原来就是这样）。和 `MemoryHttpClient.withTraceparent` 同一套算法，但这里只依赖
+ * `@opentelemetry/api`——不拖 vscode 与 SDK，纯 mocha 的单测也能跑。
+ */
+export function activeTraceparent(): Record<string, string> {
+  try {
+    const sc = trace.getSpanContext(context.active());
+    if (!sc?.traceId || !sc?.spanId) {
+      return {};
+    }
+    const flags = (sc.traceFlags & 1) === 1 ? '01' : '00';
+    return { traceparent: `00-${sc.traceId}-${sc.spanId}-${flags}` };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * 直连 proxy 的完整请求头：归因 + 传播（+ 已知时带上会话）。
+ *
+ * `sessionId` 要给就传 ACP 会话 id——proxy 用它把 span 归到同一个 Langfuse
+ * session，和 agent-core 侧的 `langfuse.session.id` 对齐。
+ */
+export function proxyHeaders(sessionId?: string): Record<string, string> {
+  return {
+    ...clientAttributionHeaders(),
+    ...activeTraceparent(),
+    ...(sessionId ? { 'x-session-id': sessionId } : {}),
   };
 }

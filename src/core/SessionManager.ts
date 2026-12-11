@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { EventEmitter } from 'node:events';
-import { otelSessionStart, otelTurnStart, otelTurnEnd, otelSessionEnd, otelSetTurnModel, otelTurnContext, runWithTurnContext, runWithContext } from '../utils/OtelTrace';
+import { otelSessionStart, otelTurnStart, otelTurnEnd, otelSessionEnd, otelSetTurnModel, otelTurnContext, otelTurnMeta, runWithTurnContext, runWithContext } from '../utils/OtelTrace';
 
 import type {
   NewSessionResponse,
@@ -1246,10 +1246,15 @@ export class SessionManager extends EventEmitter {
       // Run the whole prompt stream inside the turn's context so tool-driven
       // memory calls (and anything else spawned here) inherit the turn's
       // traceparent. otelTurnStart already ran before the recall dispatch.
+      // `_meta.traceparent` carries this turn's trace into the agent adapter,
+      // which spawns the CLI — the one process boundary ACP can cross, since the
+      // child's environment is fixed at spawn and a turn is not. Without it a
+      // vscode-acp turn and its agent-core run are two unrelated traces.
       const response = await runWithTurnContext(sessionId, () =>
         connInfo.connection.prompt({
           sessionId,
           prompt,
+          _meta: otelTurnMeta(sessionId),
         }),
       );
 
@@ -1806,6 +1811,7 @@ export class SessionManager extends EventEmitter {
       await connInfo.connection.prompt({
         sessionId,
         prompt: [{ type: 'text', text: command }],
+        _meta: otelTurnMeta(sessionId),
       });
     } catch (e: any) {
       log(`sendSlashCommand: failed for session ${sessionId}: ${e?.message ?? e}`);

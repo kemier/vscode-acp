@@ -13,6 +13,8 @@ import {
   otelToolStart,
   otelTurnEnd,
   otelTurnStart,
+  otelTurnContext,
+  otelTurnPropagation,
   otelPhaseStart,
   otelPhaseEnd,
   otelSetTurnModel,
@@ -544,5 +546,52 @@ suite('OTel: compaction becomes a compact graph node', () => {
     otelTurnEnd('s-c', false);
     assert.strictEqual(compacts().length, 1, 'turn end exports the leftover compaction');
     assert.strictEqual(compacts()[0].attributes['compact.summary'], 'missing');
+  });
+});
+
+/**
+ * Cross-process propagation.
+ *
+ * A turn's root span is the trace root, so handing its context to the other two
+ * processes (agent adapter → CLI, and the proxy fetches) is the only way the
+ * whole chain lands in one trace. Before this, a vscode-acp turn and its
+ * agent-core run were two unrelated traces joined only by session id.
+ */
+suite('OTel: turn context is propagated out of the extension host', () => {
+  let exporter: InMemorySpanExporter;
+
+  setup(() => {
+    exporter = new InMemorySpanExporter();
+    initOtelForTesting(exporter);
+    otelSessionStart('s-prop', 'Claude Code', '/workspace/app');
+    otelTurnStart('s-prop', 'hello', 'claude-x');
+  });
+
+  teardown(async () => {
+    await otelShutdown();
+  });
+
+  test('traceparent + x-session-id point at the turn root', () => {
+    const headers = otelTurnPropagation('s-prop');
+    const match = /^00-([0-9a-f]{32})-([0-9a-f]{16})-(0[01])$/.exec(headers.traceparent ?? '');
+    assert.ok(match, `not a v00 traceparent: ${headers.traceparent}`);
+    assert.strictEqual(headers['x-session-id'], 's-prop');
+
+    // The parent id must be the TURN ROOT, not some intermediate span: agent-core
+    // adopts it as its run span's parent, so pointing at a span that never gets
+    // exported would leave the whole downstream chain dangling.
+    const rootContext = otelTurnContext('s-prop');
+    const rootSpanContext = rootContext && trace.getSpanContext(rootContext);
+    assert.ok(rootSpanContext, 'turn root span context must exist while the turn is open');
+    assert.strictEqual(match![1], rootSpanContext!.traceId);
+    assert.strictEqual(match![2], rootSpanContext!.spanId);
+  });
+
+  test('a session with no open turn propagates nothing', () => {
+    // Merging the result must be unconditional, so "nothing" has to be `{}`
+    // rather than `{traceparent: undefined}`.
+    assert.deepStrictEqual(otelTurnPropagation('s-unknown'), {});
+    otelTurnEnd('s-prop', false);
+    assert.deepStrictEqual(otelTurnPropagation('s-prop'), {});
   });
 });

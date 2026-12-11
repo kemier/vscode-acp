@@ -467,6 +467,57 @@ export function runWithContext<T>(ctx: Context | undefined, fn: () => T): T {
   return ctx ? context.with(ctx, fn) : fn();
 }
 
+/**
+ * W3C trace context for one turn, as HTTP/`_meta` fields.
+ *
+ * The turn's root span is the trace root (see otelTurnStart), so anything that
+ * propagates this carries the caller's trace into a DIFFERENT process — which
+ * is otherwise the exact place the chain breaks:
+ *
+ *   - `_meta.traceparent` on `session/prompt` → agent-cli-acp puts it in the
+ *     spawned CLI's environment, so agent-core's run span joins this trace
+ *     instead of starting its own (see agent-cli-acp's prompt handler);
+ *   - `traceparent` + `x-session-id` on the direct `:8317` fetches
+ *     (summarize-session, fork) → the proxy's server span nests under the turn
+ *     too, instead of becoming an orphan root.
+ *
+ * `x-session-id` is the ACP session id (a UUID). agent-core then propagates the
+ * SAME value to the proxy, so all three processes agree on the session and
+ * Langfuse's Sessions view shows one conversation instead of two.
+ *
+ * Empty when tracing is off or no turn span exists — callers merge the result
+ * unconditionally.
+ */
+export function otelTurnPropagation(sessionId: string): Record<string, string> {
+  const s = registry.get(sessionId);
+  const sc = s?.turn?.spanContext();
+  if (!sc?.traceId || !sc?.spanId) {
+    return {};
+  }
+  const flags = (sc.traceFlags & 1) === 1 ? '01' : '00';
+  return {
+    traceparent: `00-${sc.traceId}-${sc.spanId}-${flags}`,
+    'x-session-id': sessionId,
+  };
+}
+
+/**
+ * `_meta` payload for `session/prompt`.
+ *
+ * Same values as `otelTurnPropagation`, but `sessionId` is spelled the way ACP
+ * implementors read it — `_meta` is a JSON object for ACP extensions, not an
+ * HTTP header bag, so repeating the header name there would be confusing.
+ */
+export function otelTurnMeta(sessionId: string): Record<string, string> {
+  const propagation = otelTurnPropagation(sessionId);
+  const meta: Record<string, string> = {};
+  if (propagation.traceparent) {
+    meta.traceparent = propagation.traceparent;
+    meta.sessionId = sessionId;
+  }
+  return meta;
+}
+
 export function otelTurnStart(sessionId: string, text: string, modelId?: string): void {
   const s = registry.get(sessionId);
   if (!s || !ensureInit()) {

@@ -1704,7 +1704,17 @@ export function activate(context: vscode.ExtensionContext): void {
               title: `Summarizing conversation from ${sourceAgentName}...`,
               cancellable: false,
             },
-            async () => summarizeSession(`Forked from ${sourceAgentName}`, summaryMessages, readSessionSummarySettings()),
+            // Session id is the TARGET: the fork summary is attributed to the
+            // session the user is about to enter, so its proxy span groups with
+            // that conversation rather than the source one it summarizes.
+            async () =>
+              summarizeSession(
+                `Forked from ${sourceAgentName}`,
+                summaryMessages,
+                readSessionSummarySettings(),
+                fetch,
+                sessionId,
+              ),
           );
           forkBody = summarized.summary;
           log(

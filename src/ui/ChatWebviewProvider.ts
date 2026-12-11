@@ -4504,7 +4504,17 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       // other failure (capture, etc.); this one keeps the summarize error text.
       let result: { summary: string; model: string };
       try {
-        result = await summarizeSession(picked.title, messages, summaryCfg);
+        // Pass the ACTIVE session so the proxy's summarize span joins the turn
+        // trace and lands in the same Langfuse session. `picked` is the session
+        // being summarized, not the one the user is in — the trace parent
+        // belongs to the active turn.
+        result = await summarizeSession(
+          picked.title,
+          messages,
+          summaryCfg,
+          fetch,
+          this.sessionManager.getActiveSessionId() ?? undefined,
+        );
       } catch (e: any) {
         this.postMessage({
           type: 'sessionSummary',

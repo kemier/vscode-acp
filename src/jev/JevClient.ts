@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { clientAttributionHeaders } from '../utils/clientIdentity';
+import { proxyHeaders } from '../utils/clientIdentity';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -198,7 +198,9 @@ export class JevClient {
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${this.cfg.apiKey}`,
-            ...clientAttributionHeaders(),
+            // traceparent: the judge call is a direct :8317 request, so without
+            // propagation its span is an orphan root in Langfuse.
+            ...proxyHeaders(),
           },
           body,
           signal: AbortSignal.timeout(this.cfg.timeoutMs),

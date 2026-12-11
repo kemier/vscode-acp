@@ -12,7 +12,7 @@
  * (same constraint as src/core/memory/*.ts).
  */
 
-import { clientAttributionHeaders } from '../utils/clientIdentity';
+import { proxyHeaders } from '../utils/clientIdentity';
 
 export interface FallbackSummarySettings {
   /** OpenAI-compatible base URL, e.g. https://api.deepseek.com. Empty = fallback disabled. */
@@ -82,13 +82,15 @@ export async function summarizeViaChatCompletions(
   title: string,
   messages: Array<{ role: string; content: string }>,
   settings: FallbackSummarySettings,
+  /** ACP session id, when the caller has one (proxy session attribution). */
+  sessionId?: string,
 ): Promise<SessionSummaryResult> {
   const response = await fetch(buildChatCompletionsUrl(settings.fallbackEndpoint), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${settings.fallbackApiKey}`,
-      ...clientAttributionHeaders(),
+      ...proxyHeaders(sessionId),
     },
     body: JSON.stringify({
       model: settings.fallbackModel,

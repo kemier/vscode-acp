@@ -11,7 +11,7 @@
  * This module is vscode-free so it stays unit-testable under plain mocha
  * (same constraint as src/core/SessionSummaryFallback.ts).
  */
-import { clientAttributionHeaders } from '../utils/clientIdentity';
+import { proxyHeaders } from '../utils/clientIdentity';
 import {
   summarizeViaChatCompletions,
   type FallbackSummarySettings,
@@ -52,12 +52,17 @@ export async function summarizeSession(
   messages: SummarizeMessage[],
   settings: SummarizerSettings,
   fetchImpl: typeof fetch = fetch,
+  /** ACP session id, when the caller has one: the proxy groups by it. */
+  sessionId?: string,
 ): Promise<SessionSummaryResult> {
   let primaryError: string;
   try {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      ...clientAttributionHeaders(),
+      // Attribution + traceparent (+ session when known): without the trace
+      // context the proxy opens a fresh trace per summary request, so the
+      // span shows up as an orphan root next to the turn it belongs to.
+      ...proxyHeaders(sessionId),
     };
     if (settings.apiKey) {
       headers.Authorization = `Bearer ${settings.apiKey}`;
@@ -85,7 +90,7 @@ export async function summarizeSession(
     throw new Error(`summarize failed (${primaryError}); no fallback endpoint configured`);
   }
   try {
-    return await summarizeViaChatCompletions(title, messages, settings);
+    return await summarizeViaChatCompletions(title, messages, settings, sessionId);
   } catch (e: unknown) {
     const fallbackError = e instanceof Error ? e.message : String(e);
     throw new Error(`summarize failed (${primaryError}); fallback failed (${fallbackError})`);
