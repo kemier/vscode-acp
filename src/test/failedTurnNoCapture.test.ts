@@ -28,9 +28,14 @@ suite('memory is not captured for a failed turn', () => {
   test('a failed turn discards the buffer instead of capturing it', () => {
     const at = SM.indexOf('if (turnFailed) {');
     assert.ok(at > 0, 'capture must be gated on the outcome');
-    const body = SM.slice(at, at + 700);
+    const body = SM.slice(at, at + 900);
     assert.ok(body.includes('this.memoryProvider.discardTurn(sessionId)'), 'must discard');
-    assert.ok(body.includes('this.memoryProvider.endTurn(sessionId)'), 'a good turn still captures');
+    // Match the method, not the receiver expression. The capture path binds a
+    // local alias first (`const memoryProvider = this.memoryProvider`) so the
+    // call inside `runWithContext` cannot observe a swapped provider mid-flight,
+    // so pinning `this.memoryProvider.endTurn` made this assertion fail on a
+    // refactor that preserved the behaviour it is meant to protect.
+    assert.ok(/\.endTurn\(sessionId\)/.test(body), 'a good turn still captures');
   });
 
   test('discarding actually clears the buffer, so the next turn cannot inherit it', () => {
