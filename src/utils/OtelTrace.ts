@@ -361,30 +361,6 @@ function closeChat(s: SessionTrace): void {
   }
 }
 
-/**
- * Stamp per-call token usage onto the open iteration's chat span, so Langfuse
- * computes cost for IDE-hosted sessions (the extension never sees the request
- * payload or the tokens otherwise). The bridge (claude-code-acp) forwards the
- * CLI's per-call breakdown on its `usage_update` session/update.
- */
-export function otelChatUsage(
-  sessionId: string,
-  usage: { input?: number; output?: number; cacheRead?: number },
-): void {
-  const s = registry.get(sessionId);
-  if (!s?.chat) {
-    return;
-  }
-  const attrs: Record<string, string> = {};
-  if (usage.input && usage.input > 0) attrs['gen_ai.usage.input_tokens'] = String(usage.input);
-  if (usage.output && usage.output > 0) attrs['gen_ai.usage.output_tokens'] = String(usage.output);
-  if (usage.cacheRead && usage.cacheRead > 0) {
-    attrs['gen_ai.usage.cache_read.input_tokens'] = String(usage.cacheRead);
-  }
-  if (Object.keys(attrs).length > 0) {
-    s.chat.setAttributes(attrs);
-  }
-}
 
 /**
  * Backfill the turn's model once it becomes known: the model list arrives

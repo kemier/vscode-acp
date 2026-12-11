@@ -370,8 +370,8 @@ suite('OTel: chat span TTFT from streamed chunks', () => {
   });
 });
 
-suite('OTel: per-call usage and tool input fallback', () => {
-  test('usage_update stamps the open chat span; tool input falls back to title', () => {
+suite('OTel: usage stays with the gateway; tool input fallback', () => {
+  test('usage_update does not stamp usage on chat spans; tool input falls back to title', () => {
     const exporter = new InMemorySpanExporter();
     initOtelForTesting(exporter);
     const handler = new SessionUpdateHandler();
@@ -398,10 +398,14 @@ suite('OTel: per-call usage and tool input fallback', () => {
     const chats = exporter.getFinishedSpans().filter((s) => s.name.startsWith('chat '));
     // usage arrived during iteration 1; the tool_call opened iteration 2.
     assert.strictEqual(chats.length, 2);
-    assert.strictEqual(chats[0].attributes['gen_ai.usage.input_tokens'], '1200');
-    assert.strictEqual(chats[0].attributes['gen_ai.usage.output_tokens'], '34');
-    assert.strictEqual(chats[0].attributes['gen_ai.usage.cache_read.input_tokens'], '900');
-    assert.strictEqual(chats[1].attributes['gen_ai.usage.input_tokens'], undefined);
+    // 计费正主是网关(vllm-proxy):它的 span 对每笔调用都带服务端真实 usage。
+    // chat span 再导出一份相同数字会让 Langfuse 把同一调用算两遍钱,所以
+    // usage_update 不得在 chat span 上盖任何 gen_ai.usage.* 属性。
+    for (const chat of chats) {
+      for (const key of Object.keys(chat.attributes)) {
+        assert.ok(!key.startsWith('gen_ai.usage.'), `unexpected usage attr ${key}`);
+      }
+    }
     const [tool] = exporter.getFinishedSpans().filter((s) => s.name === 'execute_tool curl -s example');
     assert.ok(tool, 'tool span without rawInput still ends');
     assert.strictEqual(tool.attributes['gen_ai.tool.call.arguments'], 'curl -s example');
