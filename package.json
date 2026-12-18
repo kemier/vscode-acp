@@ -365,6 +365,11 @@
                 "acp"
               ],
               "env": {}
+            },
+            "Agent CLI": {
+              "command": "agent-cli-acp",
+              "args": [],
+              "env": {}
             }
           }
         },

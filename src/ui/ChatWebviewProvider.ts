@@ -7060,6 +7060,11 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       white-space: nowrap;
       flex: 1;
     }
+    .slash-popup-item .cmd-hint {
+      opacity: 0.5;
+      font-style: italic;
+      margin-left: 0.5em;
+    }
 
     /* Spinner */
     .spinner {
@@ -14827,9 +14832,10 @@ if (welcomeConnectAgent) welcomeConnectAgent.addEventListener('click', () => {
         const item = document.createElement('div');
         item.className = 'slash-popup-item' + (i === 0 ? ' active' : '');
         item.dataset.index = String(i);
+        var hint = (cmd.input && cmd.input.hint) ? ' <span class="cmd-hint">' + escapeHtml(cmd.input.hint) + '</span>' : '';
         item.innerHTML =
           '<span class="cmd-name">/' + escapeHtml(cmd.name) + '</span>' +
-          '<span class="cmd-desc">' + escapeHtml(cmd.description) + '</span>';
+          '<span class="cmd-desc">' + escapeHtml(cmd.description) + hint + '</span>';
         item.addEventListener('click', () => selectSlashCommand(cmd));
         item.addEventListener('mouseenter', () => {
           slashPopupSelectedIdx = i;
