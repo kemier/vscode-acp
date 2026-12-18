@@ -1282,6 +1282,10 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       switch (message.type) {
         case 'sendPrompt':
           this._hasChatContent = true;
+          // Idempotent with the webview's own 'voiceSendDiscard' (posted by
+          // handleSend): cancelPendingTranscript() is a no-op once the take is
+          // gone. This call still matters for sends that never went through
+          // handleSend — fork-to-agent dispatch, a drained entry.
           // message.selections is present only for a drained/queued entry, which
           // carries the selection captured when it was composed.
           await this.handleSendPrompt(
@@ -1373,6 +1377,15 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
           break;
         case 'voiceToggle':
           await this.voiceInput.toggle();
+          break;
+        // The composer sent a message (direct or queued) while a take was still
+        // in flight. Release the mic immediately instead of waiting for the
+        // host's handleSendPrompt: a queued message only reaches the host when
+        // the CURRENT turn drains, so the ⏳ "transcribing" face would outlive
+        // the send by the whole turn. Mirrors cancelPendingTranscript() in
+        // handleSendPrompt — it is a no-op when no take is in flight.
+        case 'voiceSendDiscard':
+          this.voiceInput.cancelPendingTranscript();
           break;
         case 'screenRecordToggle':
           await this.screenRecord.toggle();
@@ -11981,6 +11994,18 @@ function handleSend() {
   wvProbe('handleSend ENTER', 'textLen=' + text.length + ' hasImages=' + (pendingImages.length > 0));
   wvQueueLog('send:ENTER', 'len=' + text.length);
   if (!text && pendingImages.length === 0 && !pendingVideoAttached) return;
+  // A send commits the composer, so any take still recording / transcribing /
+  // correcting is finished as far as the user is concerned. Tell the host right
+  // away (it drops the late transcript and returns the mic to idle) instead of
+  // waiting for handleSendPrompt — a message queued mid-turn only reaches the
+  // host when the CURRENT turn drains, which would leave the mic on ⏳ for the
+  // whole turn. Mirrors the cancel in the host's handleSendPrompt, which is a
+  // no-op once the take is gone. The host's own 'voiceState' idle message is
+  // what repaints the button, so no local setVoiceState here (it would
+  // double-bump stopGeneration and skip the real cancel).
+  if (voiceState !== 'idle') {
+    vscode.postMessage({ type: 'voiceSendDiscard' });
+  }
   // Guard: don't send if there's no active agent session (e.g. after reload
   // before reconnecting). The Send button is also disabled via
   // updateSendButton, but this catches edge cases like Enter key.
