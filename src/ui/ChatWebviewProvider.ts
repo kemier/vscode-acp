@@ -1509,6 +1509,15 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
           });
           this._conversationExportResolver = undefined;
           break;
+        case 'contextCleared': {
+          const clearedSessionId =
+            (typeof message.sessionId === 'string' && message.sessionId) ||
+            this.sessionManager.getActiveSessionId();
+          if (clearedSessionId) {
+            this.sessionManager.onContextCompacted(clearedSessionId);
+          }
+          break;
+        }
         case 'compactionCompleted':
           // The webview finished wiping the conversation after compaction
           // (manual /compact or engine auto-compaction). The previously
@@ -11887,6 +11896,12 @@ function handleLocalSlashCommand(cmdText, force) {
       // promptEnd must not FIFO-drain leftovers into the wiped panel.
       clearDiscardQueue = true;
      vscode.postMessage({ type: 'sendPrompt', text: '/clear' });
+     // /clear deletes the agent checkpoint. The next prompt must re-inject
+     // persona/skills; those gates otherwise stay closed for this session id.
+     vscode.postMessage({
+       type: 'contextCleared',
+       sessionId: (sessionState && sessionState.sessionId) || undefined,
+     });
      // After /clear, chatHistory belongs to current session.
      chatHistoryOriginSessionId = (sessionState && sessionState.sessionId) || null;
    }
@@ -22854,7 +22869,7 @@ function updateAttachButtonVisibility(promptCaps, modelImageSupport) {
        if (isCompacting) {
          if (compactedWarningText || compactedNoticeText) {
            flushCompactionMessages();
-         } else if (isClaudeAgent() || isPiAgent()) {
+         } else if (isClaudeAgent() || isPiAgent() || isAgentCliAgent()) {
            compactedNoticeText = 'Compacting completed.';
            flushCompactionMessages();
          }
@@ -24349,6 +24364,33 @@ function updateAttachButtonVisibility(promptCaps, modelImageSupport) {
       var wasManual = manualCompacting;
       compactedWarningText = '';
       compactedNoticeText = '';
+      // Agent CLI session/load does not replay history. The saved transcript
+      // is the only copy, so compaction resets memory gates and leaves the
+      // panel intact. Claude/Codex/Kiro still wipe: their load replays the
+      // compacted session.
+      if (isAgentCliAgent()) {
+        if (kiroCompactWatchdog) { clearTimeout(kiroCompactWatchdog); kiroCompactWatchdog = null; }
+        hideCompactionProgress();
+        isCompacting = false;
+        manualCompacting = false;
+        drainPendingPostCompactChunks();
+        if (notice) {
+          showTransientHint('Context compacted', 3000);
+        }
+        if (wasManual) {
+          showCompactNotice();
+          if (statusEl) statusEl.innerHTML = '';
+          setProcessing(false, 'agent-cli-compact-preserved');
+        } else {
+          restoreProcessingStatusSpinner();
+        }
+        vscode.postMessage({
+          type: 'compactionCompleted',
+          sessionId: (sessionState && sessionState.sessionId) || undefined,
+          summaryText: notice || warning || '',
+        });
+        return;
+      }
       if (!warning && !notice) {
         isCompacting = false;
         manualCompacting = false;
@@ -24646,6 +24688,14 @@ function updateAttachButtonVisibility(promptCaps, modelImageSupport) {
      *  same pattern as Claude — no _meta.contextCompaction meta. */
     function isPiAgent() {
       return /pi(\\s*agent|-acp)?$/i.test(currentAgentLabel());
+    }
+
+    /** Agent CLI (agent-cli-acp) keeps its transcript in the webview.
+     *  session/load replays nothing, so a compaction wipe would erase the
+     *  only copy of the chat and a reload would come back empty. */
+    function isAgentCliAgent() {
+      var label = currentAgentLabel().toLowerCase();
+      return label === 'agent cli' || label.indexOf('agent-cli') >= 0 || label.indexOf('agent cli') >= 0;
     }
 
     /** Agent post-compact noise that must not land in the chat panel. */
