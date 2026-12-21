@@ -20,6 +20,10 @@ import { otelCompactionEnd } from '../utils/OtelTrace';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { SessionManager } from '../core/SessionManager';
+import {
+  isAgentCliAgent,
+  loadProxyModelImageSupport,
+} from '../core/modelImageSupport';
 import { getAgentConfig } from '../config/AgentConfig';
 import { SessionUpdateHandler, SessionUpdateListener } from '../handlers/SessionUpdateHandler';
 import { TerminalContextProvider } from '../handlers/TerminalContextProvider';
@@ -507,6 +511,14 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
   private modelImageOverrides: Map<string, boolean> = new Map();
 
   /**
+   * Agent CLI model → image flag from the local proxy `/v1/models`.
+   * Null until the first successful load. A failed load stays null so the
+   * next state push retries instead of caching an empty capability map.
+   */
+  private proxyModelImageSupport: Map<string, boolean> | null = null;
+  private proxyModelImageLoad: Promise<void> | null = null;
+
+  /**
    * Fallback timer for cancel: if the agent doesn't acknowledge a
    * session/cancel within 5s (some agents ignore it or hang), force
    * the webview out of processing mode so the Stop button recovers.
@@ -722,11 +734,45 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
         obj[k] = v;
       }
     }
+    // Agent CLI models are declared by the proxy, not the Codex catalog.
+    // Merge those flags so a local model switch sees the same answer as the host.
+    const agentName = this.sessionManager.getActiveAgentName() ?? undefined;
+    if (isAgentCliAgent(agentName)) {
+      this.ensureProxyModelImageSupport();
+      if (this.proxyModelImageSupport) {
+        for (const [k, v] of this.proxyModelImageSupport) {
+          obj[k] = v;
+        }
+      }
+    }
     // Settings overrides win over catalog entries with the same slug.
     for (const [k, v] of this.modelImageOverrides) {
       obj[k] = v;
     }
     return obj;
+  }
+
+  /**
+   * Load Agent CLI image flags from the proxy. The attach button is decided
+   * synchronously, so a completed load re-pushes session state.
+   */
+  private ensureProxyModelImageSupport(): void {
+    if (this.proxyModelImageSupport || this.proxyModelImageLoad) {
+      return;
+    }
+    const baseUrl = process.env.AGENT_CORE_OPENAI_BASE_URL || 'http://127.0.0.1:8317/v1';
+    const apiKey = process.env.AGENT_CORE_OPENAI_API_KEY;
+    this.proxyModelImageLoad = loadProxyModelImageSupport(baseUrl, apiKey)
+      .then((map) => {
+        this.proxyModelImageSupport = map;
+        this.proxyModelImageLoad = null;
+        this.sendCurrentState();
+      })
+      .catch((err: unknown) => {
+        this.proxyModelImageLoad = null;
+        const message = err instanceof Error ? err.message : String(err);
+        log(`Agent CLI proxy image support unavailable: ${message}`);
+      });
   }
 
   /**
@@ -3420,6 +3466,16 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       }
       return true;
     }
+    // Agent CLI: the proxy `/v1/models` list is the capability source.
+    // A model the proxy marks with `image` shows the attach button. A model
+    // listed without image, or not yet loaded, stays hidden.
+    if (isAgentCliAgent(agentName)) {
+      this.ensureProxyModelImageSupport();
+      if (!this.proxyModelImageSupport || !this.proxyModelImageSupport.has(base)) {
+        return false;
+      }
+      return this.proxyModelImageSupport.get(base) === true;
+    }
     this.loadModelImageSupport();
     if (!this.modelImageSupport || this.modelImageSupport.size === 0) {
       return false;
@@ -4693,6 +4749,9 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
   private sendCurrentState(opts?: { isPromptInFlightOverride?: boolean }): void {
     const activeId = this.sessionManager.getActiveSessionId();
     const session = activeId ? this.sessionManager.getSession(activeId) : null;
+    if (session && isAgentCliAgent(session.agentName)) {
+      this.ensureProxyModelImageSupport();
+    }
     // TEMP-DEBUG: log every state push with the in-flight snapshot so we can
     // see which state message carries isPromptInFlight when Kiro resume loads.
     const _inflightAtSend =
