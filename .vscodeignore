@@ -23,8 +23,13 @@ node_modules/**
 out/**
 .vscode-test/**
 .DS_Store
+# AppleDouble resource-fork files from synced/shared volumes.
+._*
 .github/**
 .codex/**
 AGENTS.md
 *.vsix
 *.sqlite3
+# WAL sidecars of any sqlite database. *.sqlite3 above covers the database only,
+# so -shm/-wal leaked into the package and got installed next to the extension.
+*.sqlite3-*

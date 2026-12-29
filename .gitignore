@@ -5,6 +5,9 @@ out/
 *.map
 .vscode-test/
 .DS_Store
+# AppleDouble resource-fork files, written onto synced/shared volumes alongside
+# the real file. Noise in every git status.
+._*
 .kiro/*
 .npmrc
 pnpm-lock.yaml
@@ -21,3 +24,6 @@ docs/diagrams/*.delivery.json
 .agent-core-history
 
 checkpoints.sqlite3
+# WAL sidecars of any sqlite database, not just checkpoints.sqlite3 above — they
+# appear and disappear as the database is written, so they must never be tracked.
+*.sqlite3-*
