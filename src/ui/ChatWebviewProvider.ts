@@ -6965,6 +6965,19 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       opacity: 0.9;
     }
 
+    /* Mid-turn queue affordance. Send and Stop are ONE toggle, so during a turn
+       the only button cancels. This badge names the path that actually submits a
+       message mid-turn (Enter -> handleQueue) without adding a competing button.
+       Deliberately inert: pointer-events:none keeps it a hint, not a control. */
+    .queue-hint {
+      font-size: 11px;
+      line-height: 1;
+      opacity: 0.7;
+      white-space: nowrap;
+      pointer-events: none;
+      color: var(--vscode-descriptionForeground, #888);
+    }
+
     /* Message queue — shows messages waiting to be sent */
     .msg-queue {
       display: flex;
@@ -7295,6 +7308,7 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
   <button class="mic-btn" id="micBtn" title="Dictate: click to start recording, click again to transcribe (local STT)" ${voiceEnabled ? '' : 'style="display:none;"'}>🎙</button>
   <button class="screen-btn" id="screenBtn" title="Record a window or display (incl. extended screens), then send for video understanding" ${visionEnabled ? '' : 'style="display:none;"'}>🖥</button>
    <button class="attach-btn" id="attachBtn" title="Attach image (or paste)" style="display:none;">📎</button>
+  <span class="queue-hint" id="queueHint" style="display:none;"></span>
   <button class="send-stop-btn send" id="sendStopBtn" disabled>Send</button>
 </div>
  </div>
@@ -7346,6 +7360,7 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
    const emptyState = document.getElementById('emptyState');
     const promptInput = document.getElementById('promptInput');
     const sendStopBtn = document.getElementById('sendStopBtn');
+    const queueHintEl = document.getElementById('queueHint');
     const attachBtn = document.getElementById('attachBtn');
     const micBtn = document.getElementById('micBtn');
     const screenBtn = document.getElementById('screenBtn');
@@ -11232,10 +11247,47 @@ var end = displayText.length;
        vscode.postMessage({ type: 'debugLog', message: '[STEER-DIAG] ' + detail });
      } catch (_e) { /* diagnostics must never break the send path */ }
    }
+  /**
+   * What the composer should say about the send/stop toggle.
+   *
+   * Send and Stop are ONE toggle. While a turn streamed, updateSendButton bailed
+   * out on its first line, so the toggle stayed pinned to "Stop" no matter what
+   * was in the composer — and clicking the only button CANCELS the turn. The path
+   * that actually submits a message mid-turn (Enter -> handleQueue) was always
+   * there but named nowhere on screen. A dictated message hit this hardest: the
+   * transcript lands in the composer and, with acp.voice.autoSend off, stops
+   * there — looking submitted while sitting unsendable beside a "Stop" button.
+   *
+   * Returns the badge to show beside the toggle plus the toggle's own tooltip.
+   * An empty badge means hide it. Pure on purpose: the webview script cannot be
+   * imported, so this is the testable half of the fix (see the companion test).
+   */
+  function composerToggleHint(isProcessing, hasContent) {
+    if (!isProcessing) {
+      return { hint: '', title: '' };
+    }
+    if (!hasContent) {
+      return { hint: '', title: 'Stop — cancel the current turn' };
+    }
+    return {
+      hint: '↵ Enter to queue',
+      title: 'A turn is still running. Press Enter to queue this message — it sends when the turn ends. Clicking Stop cancels the turn instead.',
+    };
+  }
+
    function updateSendButton() {
-     if (isProcessing) return; // Stop button is always enabled
      const hasText = promptInput.value.trim().length > 0;
      const hasAttach = pendingImages.length > 0 || pendingVideoAttached;
+     // Applied on BOTH sides of the isProcessing bail-out below: the toggle keeps
+     // its Stop face while a turn runs (it is the only way to cancel), but the
+     // tooltip and the badge beside it now say what Enter does.
+     const hintState = composerToggleHint(isProcessing, hasText || hasAttach);
+     sendStopBtn.title = hintState.title;
+     if (queueHintEl) {
+       queueHintEl.textContent = hintState.hint;
+       queueHintEl.style.display = hintState.hint ? '' : 'none';
+     }
+     if (isProcessing) return; // Stop button is always enabled
      sendStopBtn.disabled = (!hasText && !hasAttach) || !hasActiveSession;
      wvProbe('updateSendButton', 'hasText=' + hasText + ' hasAttach=' + hasAttach + ' disabled=' + sendStopBtn.disabled + ' btnText=' + sendStopBtn.textContent);
    }
@@ -12692,7 +12744,7 @@ function handleSend() {
         voicePartialText = '';
         promptInput.dispatchEvent(new Event('input', { bubbles: true }));
         promptInput.focus();
-        if (autoSend) handleSend();
+        if (autoSend) { handleSend(); } else { voiceInsertedDuringTurnHint(); }
         return;
       }
     }
@@ -12720,7 +12772,25 @@ function handleSend() {
     promptInput.focus();
     if (autoSend) {
       handleSend();
+    } else {
+      voiceInsertedDuringTurnHint();
     }
+  }
+
+  /**
+   * A voice take landed in the composer WHILE a turn was streaming.
+   *
+   * With acp.voice.autoSend off (the default) a take is only inserted, never
+   * sent. Mid-turn that left the text sitting in a composer whose single toggle
+   * read "Stop" — clicking it cancelled the running turn, so a dictated message
+   * looked submitted while being one wrong click away from aborting the turn.
+   * The badge from composerToggleHint covers the resting state; this names it at
+   * the moment it happens. DOM-only via showVoiceNotice, so it never reaches
+   * chatHistory and cannot survive a reload.
+   */
+  function voiceInsertedDuringTurnHint() {
+    if (!isProcessing) { return; }
+    showVoiceNotice('Voice text inserted — press Enter to queue it for after this turn. Stop would cancel the turn instead.');
   }
 
   // Compact mode toggle — collapse/expand all turn folds (thought + tools + reply)
@@ -24439,7 +24509,14 @@ function updateAttachButtonVisibility(promptCaps, modelImageSupport) {
         if (wasManual) {
           showCompactNotice();
           if (statusEl) statusEl.innerHTML = '';
-          setProcessing(false, 'agent-cli-compact-preserved');
+          // The reason names the GUARD, not the outcome: this latch drop only
+          // happens on a manual /compact, and an auto-compaction falls to the
+          // else below and keeps streaming. It was 'agent-cli-compact-preserved'
+          // (named after what it does NOT do), which read as an unconditional
+          // clear and tripped kiroAutoCompactProcessing's invariant that every
+          // compaction-related setProcessing(false) must name a terminal outcome
+          // or say 'manual' — see finalizeKiroCompact-manual for the convention.
+          setProcessing(false, 'agent-cli-compact-manual');
         } else {
           restoreProcessingStatusSpinner();
         }
