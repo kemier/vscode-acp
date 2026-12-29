@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { trace, SpanStatusCode } from '@opentelemetry/api';
 import { BasicTracerProvider, InMemorySpanExporter } from '@opentelemetry/sdk-trace-base';
+import { version as manifestVersion } from '../../package.json';
 import { SessionUpdateHandler } from '../handlers/SessionUpdateHandler';
 import {
   initOtelForTesting,
@@ -241,6 +242,31 @@ suite('OTel: Langfuse target and client attribution', () => {
       const attrs = span.attributes as Record<string, unknown>;
       assert.strictEqual(attrs['client.name'], 'vscode-acp');
       assert.match(String(attrs['client.id']), /^[0-9a-f]{8}$/);
+    }
+  });
+
+  test('spans carry the manifest version, not the placeholder', async () => {
+    // EMITTER_VERSION used to be built from a runtime require('../../package.json')
+    // wrapped in try/catch, which fell back to '0'. That fallback is silent: a
+    // resolver change turns every span's langfuse.version/release into "0" and
+    // nothing complains. It is now a static import of the manifest (the same one
+    // ConnectionManager reads), so this asserts the value actually shipped.
+    const exporter = new InMemorySpanExporter();
+    initOtelForTesting(exporter);
+    otelSessionStart('s-version', 'Codex CLI', '/workspace/app');
+    otelTurnStart('s-version', 'hello', 'gpt-5');
+    otelTurnEnd('s-version', false);
+    const spans = exporter.getFinishedSpans();
+    assert.ok(spans.length >= 1);
+    // Compared against the manifest itself rather than a literal, so a version
+    // bump updates this assertion instead of breaking it.
+    const expected = String(manifestVersion);
+    assert.ok(expected && expected !== 'undefined', 'the manifest really has a version');
+    for (const span of spans) {
+      const attrs = span.attributes as Record<string, unknown>;
+      assert.strictEqual(attrs['langfuse.version'], expected);
+      assert.strictEqual(attrs['langfuse.release'], expected);
+      assert.notStrictEqual(attrs['langfuse.version'], '0', 'must not be the placeholder');
     }
   });
 });

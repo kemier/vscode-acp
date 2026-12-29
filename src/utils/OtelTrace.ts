@@ -48,6 +48,10 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+// Same import ConnectionManager already uses for its own version attribute:
+// resolveJsonModule is on, so the manifest is type-checked and webpack inlines
+// it exactly as it did the require() this replaced.
+import { version as extensionVersion } from '../../package.json';
 import { log } from '../utils/Logger';
 import * as vscode from 'vscode';
 
@@ -81,14 +85,7 @@ function clientAttrs(): Record<string, string | string[]> {
   };
 }
 
-const EMITTER_VERSION = (() => {
-  try {
-    // out/utils/OtelTrace.js -> ../../package.json = extension root manifest
-    return String((require('../../package.json') as { version?: string }).version ?? '0');
-  } catch {
-    return '0';
-  }
-})();
+const EMITTER_VERSION = String(extensionVersion ?? '0');
 const EMITTER_ENV =
   vscode.workspace.getConfiguration('acp').get<string>('otel.environment')?.trim() ||
   process.env.OTEL_ENVIRONMENT?.trim() ||
@@ -134,9 +131,9 @@ export function parseLangfuseEnvFile(text: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const raw of text.split('\n')) {
     const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
+    if (!line || line.startsWith('#')) {continue;}
     const eq = line.indexOf('=');
-    if (eq <= 0) continue;
+    if (eq <= 0) {continue;}
     out[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
   }
   return out;
@@ -614,7 +611,7 @@ function capJson(value: unknown, max: number): string {
   } catch {
     text = String(value);
   }
-  if (text.length <= max) return text;
+  if (text.length <= max) {return text;}
   return `${text.slice(0, max)}…(truncated ${text.length - max} chars)`;
 }
 
@@ -628,7 +625,7 @@ function capIo(value: unknown, max: number): string {
 }
 
 function capText(text: string, max: number): string {
-  if (text.length <= max) return text;
+  if (text.length <= max) {return text;}
   return `${text.slice(0, max)}…(truncated ${text.length - max} chars)`;
 }
 
@@ -713,12 +710,12 @@ export function otelPhaseStart(
   name: string,
   attrs: Record<string, string>,
 ): Span | undefined {
-  if (!ensureInit()) return undefined;
+  if (!ensureInit()) {return undefined;}
   const s = registry.get(sessionId);
   // Phase spans only make sense inside an open turn (recall happens during
   // prompt construction, after turn start); without a turn there is no tree
   // to attach to, so skip rather than mint a nameless rootless trace.
-  if (!s?.turn) return undefined;
+  if (!s?.turn) {return undefined;}
   // memory.recall 是纯检索步骤（只查数据不改状态）→ Langfuse retriever 型
   // （docs "Available Types"）。收在这里而不是调用点：单一来源，测试直接覆盖。
   const phaseAttrs: Record<string, string> =
@@ -740,15 +737,15 @@ export function otelPhaseEnd(
   attrs?: Record<string, string>,
   io?: { input?: unknown; output?: unknown },
 ): void {
-  if (!span) return;
+  if (!span) {return;}
   if (io) {
     const content: Record<string, string> = {};
-    if (io.input !== undefined) content['langfuse.observation.input'] = capIo(io.input, PHASE_CONTENT_CAP);
-    if (io.output !== undefined) content['langfuse.observation.output'] = capIo(io.output, PHASE_CONTENT_CAP);
-    if (Object.keys(content).length > 0) span.setAttributes(content);
+    if (io.input !== undefined) {content['langfuse.observation.input'] = capIo(io.input, PHASE_CONTENT_CAP);}
+    if (io.output !== undefined) {content['langfuse.observation.output'] = capIo(io.output, PHASE_CONTENT_CAP);}
+    if (Object.keys(content).length > 0) {span.setAttributes(content);}
   }
-  if (attrs) span.setAttributes(attrs);
-  if (failed) span.setStatus({ code: SpanStatusCode.ERROR, message: 'phase failed' });
+  if (attrs) {span.setAttributes(attrs);}
+  if (failed) {span.setStatus({ code: SpanStatusCode.ERROR, message: 'phase failed' });}
   span.end();
 }
 
@@ -797,7 +794,7 @@ export interface OtelToolUpdate {
 const pendingCompactions = new Map<string, { span: Span | undefined; statsText: string }>();
 
 function compactionStatsText(stats: Record<string, string> | undefined): string {
-  if (!stats || Object.keys(stats).length === 0) return '';
+  if (!stats || Object.keys(stats).length === 0) {return '';}
   return Object.entries(stats)
     .map(([k, v]) => `${k}=${v}`)
     .join(', ');
@@ -807,14 +804,14 @@ function compactionStatsFromMeta(
   meta: NonNullable<OtelToolUpdate['_meta']>,
 ): Record<string, string> {
   const stats: Record<string, string> = {};
-  if (meta.compactTrigger) stats['compact.trigger'] = meta.compactTrigger;
-  if (meta.compactPreTokens !== undefined) stats['compact.pre_tokens'] = String(meta.compactPreTokens);
-  if (meta.compactPostTokens !== undefined) stats['compact.post_tokens'] = String(meta.compactPostTokens);
+  if (meta.compactTrigger) {stats['compact.trigger'] = meta.compactTrigger;}
+  if (meta.compactPreTokens !== undefined) {stats['compact.pre_tokens'] = String(meta.compactPreTokens);}
+  if (meta.compactPostTokens !== undefined) {stats['compact.post_tokens'] = String(meta.compactPostTokens);}
   return stats;
 }
 
 export function otelCompactionStart(sessionId: string, stats?: Record<string, string>): void {
-  if (pendingCompactions.has(sessionId)) return;
+  if (pendingCompactions.has(sessionId)) {return;}
   const span = otelPhaseStart(sessionId, 'compact', {
     'langfuse.observation.type': 'span',
     ...(stats ?? {}),
