@@ -864,6 +864,14 @@ export class SessionManager extends EventEmitter {
     // Capture in the local history store so it appears in the tree.
     this.historyStore?.upsertNew(agentName, cwd, sessionInfo.sessionId);
 
+    // Cursor returns model configOptions on session/new and leaves Agent /
+    // Plan / Ask in the legacy modes field. Merge that mode picker before the
+    // webview reads session.configOptions — createSession does not otherwise
+    // go through applyConfigOptions.
+    if (sessionInfo.configOptions && sessionInfo.configOptions.length > 0) {
+      this.applyConfigOptions(sessionInfo.sessionId, sessionInfo.configOptions);
+    }
+
     // If the agent didn't return configOptions (e.g. Kiro CLI only sends
     // legacy modes/models), probe by sending a no-op set_config_option with
     // the current model. Many agents respond with the full configOptions
@@ -961,6 +969,11 @@ export class SessionManager extends EventEmitter {
     if (pendingCfg !== undefined) {
       sessionInfo.configOptions = pendingCfg;
       this.pendingConfigOptions.delete(sessionInfo.sessionId);
+      // The buffered update arrived before the session existed, so it skipped
+      // the mode-picker merge in applyConfigOptions.
+      if (pendingCfg.length > 0) {
+        this.applyConfigOptions(sessionInfo.sessionId, pendingCfg);
+      }
     }
     const pendingTitle = this.pendingTitles.get(sessionInfo.sessionId);
     if (pendingTitle !== undefined) {
@@ -1590,10 +1603,18 @@ export class SessionManager extends EventEmitter {
           }
         }
       }
+      // Cursor accepts configId "mode" but returns configOptions without a mode
+      // entry. applyConfigOptions re-attaches the picker from session.modes, so
+      // the mode just chosen has to be recorded before that re-attach.
+      if (configId === 'mode' && session.modes) {
+        session.modes.currentModeId = value;
+      }
       this.applyConfigOptions(sessionId, options);
       // Persist the config value so it can be restored on resume/load.
       this.persistConfigValue(session, configId, value);
-      return options;
+      // Return the session copy: applyConfigOptions may have prepended the
+      // client mode option that the agent omitted from its response.
+      return session.configOptions;
     } catch (e: any) {
       // Agent doesn't support set_config_option (e.g. Kiro CLI).
       // Handle synthesized configOptions locally.
@@ -1912,14 +1933,101 @@ export class SessionManager extends EventEmitter {
       this.pendingConfigOptions.set(sessionId, options ?? []);
       return;
     }
-    session.configOptions = options ?? null;
+    // Copy so a later prepend cannot mutate the array the agent response still holds.
+    session.configOptions = options ? options.slice() : null;
     // Track whether these options were synthesized from legacy data.
     // synthesizeConfigOptions calls us with synthesized=true.
     // Real agent-provided options (from config_option_update or
     // set_config_option response) call with synthesized=false, clearing
     // the flag so setModel knows it can route through setConfigOption.
     session.synthesizedConfigOptions = synthesized;
+    this.attachLegacyModeOption(session);
     this.emit('config-options-changed', sessionId, session.configOptions);
+  }
+
+  /**
+   * True when the agent already published a mode picker. Claude Code uses
+   * category `mode` and `collaboration_mode`; those must not be duplicated.
+   */
+  private configOptionsIncludeMode(options: SessionConfigOption[]): boolean {
+    return options.some((option) => {
+      const category = String((option as { category?: string }).category || '');
+      const id = String((option as { id?: string }).id || '');
+      return (
+        category === 'mode' ||
+        category === 'collaboration_mode' ||
+        id === 'mode' ||
+        id === 'collaboration_mode' ||
+        id === 'plan_mode'
+      );
+    });
+  }
+
+  /**
+   * Cursor (and the grok agent-host behind `cursor-agent`) publishes model
+   * configOptions and still advertises Agent / Plan / Ask in the legacy
+   * `modes` field. The webview hides the legacy mode picker as soon as any
+   * configOption exists, and the synthesizer leaves a non-empty configOptions
+   * list alone, so the mode choice disappears. Prepend a mode option built
+   * from those advertised modes. The agent already applies `configId: "mode"`
+   * through session/set_config_option, and setMode routes category `mode`
+   * there.
+   */
+  private attachLegacyModeOption(session: SessionInfo): void {
+    const options = session.configOptions;
+    if (!options || options.length === 0) {
+      return;
+    }
+    if (this.configOptionsIncludeMode(options)) {
+      return;
+    }
+    const available = session.modes?.availableModes;
+    if (!available || available.length <= 1) {
+      return;
+    }
+    const modeOption = {
+      id: 'mode',
+      category: 'mode',
+      name: 'Mode',
+      description: 'Select the agent mode',
+      type: 'select',
+      // Client-synthesized marker: the webview keeps options carrying this
+      // flag across raw `config_option_update` replacements, which never
+      // include them (the agent does not know they exist).
+      synthesized: true,
+      currentValue: session.modes?.currentModeId || available[0].id,
+      options: available.map((mode) => ({
+        value: mode.id,
+        name: mode.name || mode.id,
+        description: mode.description,
+      })),
+    };
+    session.configOptions = [modeOption as SessionConfigOption, ...options];
+    log(
+      `attachLegacyModeOption: added mode picker (${available.map((mode) => mode.id).join(', ')}) for session ${session.sessionId}`,
+    );
+  }
+
+  /**
+   * Record a `current_mode_update` on the session and on the mode config
+   * option the composer renders. Without this, the next model-driven
+   * configOptions replacement rebuilds the picker from a stale currentModeId.
+   */
+  applyCurrentMode(sessionId: string, modeId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session || !modeId) {
+      return;
+    }
+    if (session.modes) {
+      session.modes.currentModeId = modeId;
+    }
+    const modeOpt = session.configOptions?.find(
+      (option) => option.category === 'mode' || option.id === 'mode',
+    );
+    if (modeOpt && modeOpt.currentValue !== modeId) {
+      modeOpt.currentValue = modeId;
+      this.emit('config-options-changed', sessionId, session.configOptions);
+    }
   }
 
   /**
@@ -3231,6 +3339,9 @@ export class SessionManager extends EventEmitter {
     this.sessions.set(forkedSessionId, sessionInfo);
     otelSessionStart(forkedSessionId, sessionInfo.agentName, sessionInfo.cwd);
     this.drainPending(sessionInfo);
+    if (sessionInfo.configOptions && sessionInfo.configOptions.length > 0) {
+      this.applyConfigOptions(forkedSessionId, sessionInfo.configOptions);
+    }
     this.agentSessions.set(agentName, forkedSessionId);
     this.activeSessionId = forkedSessionId;
     this.historyStore?.upsertNew(agentName, cwd, forkedSessionId);

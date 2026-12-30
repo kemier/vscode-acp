@@ -1730,6 +1730,12 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
     if (updateData?.sessionUpdate === 'config_option_update') {
       this.sessionManager.applyConfigOptions(update.sessionId, updateData.configOptions || []);
     }
+    if (updateData?.sessionUpdate === 'current_mode_update') {
+      const modeId = updateData.currentModeId || updateData.modeId;
+      if (typeof modeId === 'string' && modeId) {
+        this.sessionManager.applyCurrentMode(update.sessionId, modeId);
+      }
+    }
     if (updateData?.sessionUpdate === 'session_info_update') {
       this.sessionManager.applySessionInfoUpdate(update.sessionId, {
         title: updateData.title,
@@ -26132,11 +26138,12 @@ function updateAttachButtonVisibility(promptCaps, modelImageSupport) {
             modePickerLabel.textContent = current.name;
             renderModeDropdown();
           }
-          // Also update configOptions if they're being used (Pi uses configOptions)
+          // Config pickers render currentValue. Writing selected left the
+          // mode chip on the previous mode after the agent changed it.
           if (configOptions.length > 0) {
-            const modeOpt = configOptions.find(o => o.category === 'mode' || o.category === 'thought_level');
+            const modeOpt = configOptions.find(o => o && (o.category === 'mode' || o.id === 'mode'));
             if (modeOpt) {
-              modeOpt.selected = update.currentModeId || update.modeId;
+              modeOpt.currentValue = update.currentModeId || update.modeId;
               renderConfigPickers(configOptions);
             }
           }
@@ -26144,8 +26151,19 @@ function updateAttachButtonVisibility(promptCaps, modelImageSupport) {
         }
 
         case 'config_option_update': {
-          // Server pushed a full configOptions replacement
-          setConfigOptionsState(update.configOptions || []);
+          // Server pushed a full configOptions replacement. The raw list
+          // never contains client-synthesized options — the extension host
+          // attaches the legacy mode picker for Cursor AFTER intercepting
+          // this update — so carry them over, or the mode chip vanishes on
+          // every push (the raw forward is posted after configOptionsUpdate
+          // and would otherwise win).
+          var rawConfigOptions = update.configOptions || [];
+          var keptSynthesized = configOptions.filter(function (o) {
+            return o && o.synthesized && !rawConfigOptions.some(function (n) {
+              return n && (n.id === o.id || (n.category && n.category === o.category));
+            });
+          });
+          setConfigOptionsState(keptSynthesized.concat(rawConfigOptions));
           break;
         }
 

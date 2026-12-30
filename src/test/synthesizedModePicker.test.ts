@@ -94,12 +94,81 @@ suite('synthesized config options include the agent picker', () => {
     assert.ok(/id: 'reasoning_effort'/.test(body), 'effort option lost');
   });
 
-  test('agents with REAL configOptions are untouched', () => {
-    // The early return is what keeps this from affecting codex/cursor, which
-    // publish their own configOptions (including a mode one).
+  test('agents with REAL configOptions are untouched by the synthesizer', () => {
+    // The early return keeps synthesis from replacing an agent's own options.
+    // Cursor still omits the mode option; applyConfigOptions attaches that
+    // separately, without going through this synthesizer.
     const at = body.indexOf('if (session.configOptions && session.configOptions.length > 0)');
     assert.ok(at > 0, 'early return for agent-provided configOptions is gone');
     assert.ok(at < body.indexOf("id: 'mode'"), 'the guard must precede synthesis');
+  });
+});
+
+suite('Cursor configOptions still get a mode picker', () => {
+  const applyBody = bodyOf('applyConfigOptions(sessionId: string');
+  const attachBody = bodyOf('private attachLegacyModeOption(');
+  const includeBody = bodyOf('private configOptionsIncludeMode(');
+
+  test('applyConfigOptions re-attaches the mode option after every agent replacement', () => {
+    // A model switch returns configOptions with no mode entry. Without a
+    // re-attach here the picker added at session start disappears.
+    assert.ok(applyBody.includes('this.attachLegacyModeOption(session)'), 'mode option is not re-attached');
+  });
+
+  test('the attached option uses the advertised mode ids and names', () => {
+    assert.ok(attachBody.includes('session.modes?.availableModes'), 'legacy modes not read');
+    assert.ok(attachBody.includes('available.length <= 1'), 'single mode still adds a picker');
+    assert.ok(/id: 'mode'/.test(attachBody), 'no mode option id');
+    assert.ok(/category: 'mode'/.test(attachBody), 'no mode category');
+    assert.ok(attachBody.includes('session.modes?.currentModeId'), 'current mode not carried');
+    assert.ok(attachBody.includes('value: mode.id'), 'mode id not used as the value');
+    assert.ok(attachBody.includes('mode.name || mode.id'), 'advertised mode name dropped');
+  });
+
+  test('an agent that already published a mode picker is left alone', () => {
+    assert.ok(includeBody.includes("category === 'mode'"), 'mode category not recognised');
+    assert.ok(includeBody.includes("category === 'collaboration_mode'"), 'collaboration mode not recognised');
+    assert.ok(attachBody.includes('this.configOptionsIncludeMode(options)'), 'duplicate guard missing');
+  });
+
+  test('a new Cursor session merges the picker before the webview reads it', () => {
+    const created = bodyOf('private async createAcpSession(');
+    assert.ok(
+      created.includes('this.applyConfigOptions(sessionInfo.sessionId, sessionInfo.configOptions)'),
+      'createSession leaves model-only configOptions unmerged',
+    );
+  });
+
+  test('choosing a mode records currentModeId before the picker is rebuilt', () => {
+    const body = bodyOf('async setConfigOption(');
+    const success = body.slice(0, body.indexOf('} catch (e: any)'));
+    assert.ok(success.includes("configId === 'mode' && session.modes"), 'chosen mode not stored');
+    assert.ok(success.includes('session.modes.currentModeId = value'), 'currentModeId not updated');
+    assert.ok(success.includes('return session.configOptions'), 'webview is given the agent array without the mode picker');
+  });
+
+  test('current_mode_update refreshes the config mode picker currentValue', () => {
+    const provider = fs.readFileSync(path.join(ROOT, 'src/ui/ChatWebviewProvider.ts'), 'utf8');
+    assert.ok(provider.includes('this.sessionManager.applyCurrentMode('), 'host session mode is not updated');
+    const at = provider.indexOf("case 'current_mode_update':");
+    assert.ok(at > 0, 'current_mode_update handler missing');
+    const handler = provider.slice(at, at + 900);
+    assert.ok(handler.includes('modeOpt.currentValue'), 'picker still writes selected instead of currentValue');
+    assert.ok(!handler.includes('thought_level'), 'thought_level must not be treated as the mode picker');
+  });
+
+  test('the synthesized option survives raw config_option_update replacements', () => {
+    // The host intercepts config_option_update, attaches the mode picker and
+    // posts configOptionsUpdate — then forwards the RAW update to the webview
+    // as well. The raw one arrives last, so without a preserve step the mode
+    // chip vanishes on every agent push.
+    assert.ok(attachBody.includes('synthesized: true'), 'mode option is not marked as synthesized');
+    const provider = fs.readFileSync(path.join(ROOT, 'src/ui/ChatWebviewProvider.ts'), 'utf8');
+    const at = provider.indexOf("case 'config_option_update':");
+    assert.ok(at > 0, 'config_option_update handler missing');
+    const handler = provider.slice(at, at + 900);
+    assert.ok(handler.includes('o.synthesized'), 'synthesized options are not preserved');
+    assert.ok(handler.includes('keptSynthesized.concat'), 'synthesized options are not merged back');
   });
 });
 
