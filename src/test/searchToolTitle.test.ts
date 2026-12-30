@@ -51,7 +51,7 @@ suite('webview search tool titles', () => {
         pattern: 'isCursorStubToolTitle',
         path: '/Users/zaedinzeng/projects/vscode-acp/src',
       }),
-      'grep "isCursorStubToolTitle" /Users/zaedinzeng/projects/vscode-acp/src',
+      'Grep "isCursorStubToolTitle" /Users/zaedinzeng/projects/vscode-acp/src',
     );
   });
 
@@ -62,7 +62,7 @@ suite('webview search tool titles', () => {
         pattern,
         path: '/Users/zaedinzeng/projects/vscode-acp/src/test',
       }),
-      `grep ${JSON.stringify(pattern)} /Users/zaedinzeng/projects/vscode-acp/src/test`,
+      `Grep ${JSON.stringify(pattern)} /Users/zaedinzeng/projects/vscode-acp/src/test`,
     );
   });
 
@@ -72,7 +72,24 @@ suite('webview search tool titles', () => {
         pattern: "'List '",
         path: '/Users/zaedinzeng/projects/vscode-acp/dist/extension.js',
       }),
-      'grep "\'List \'" /Users/zaedinzeng/projects/vscode-acp/dist/extension.js',
+      'Grep "\'List \'" /Users/zaedinzeng/projects/vscode-acp/dist/extension.js',
+    );
+  });
+
+  test('rewrites a lowercase grep title to match the other verbs', () => {
+    assert.strictEqual(
+      recover('grep "isCursorStubToolTitle" /Users/zaedinzeng/projects/vscode-acp/src', {
+        pattern: 'isCursorStubToolTitle',
+        path: '/Users/zaedinzeng/projects/vscode-acp/src',
+      }),
+      'Grep "isCursorStubToolTitle" /Users/zaedinzeng/projects/vscode-acp/src',
+    );
+    assert.strictEqual(
+      recover('Grep "isCursorStubToolTitle" /Users/zaedinzeng/projects/vscode-acp/src', {
+        pattern: 'isCursorStubToolTitle',
+        path: '/Users/zaedinzeng/projects/vscode-acp/src',
+      }),
+      '',
     );
   });
 

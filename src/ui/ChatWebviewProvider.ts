@@ -19301,9 +19301,9 @@ function commitCurrentTextSegment(opts) {
      return '';
    }
    var scope = searchScopeFromToolRawInput(rawInput);
-   if (pattern && scope) return 'grep ' + JSON.stringify(pattern) + ' ' + scope;
-   if (pattern) return 'grep ' + JSON.stringify(pattern);
-   if (scope) return 'grep ' + scope;
+   if (pattern && scope) return 'Grep ' + JSON.stringify(pattern) + ' ' + scope;
+   if (pattern) return 'Grep ' + JSON.stringify(pattern);
+   if (scope) return 'Grep ' + scope;
    return '';
  }
 
@@ -19361,7 +19361,10 @@ function commitCurrentTextSegment(opts) {
    }
    var tick = String.fromCharCode(96);
    if (t.indexOf('List ' + tick) === 0 && scope && t.indexOf(scope) >= 0) return true;
-   var verb = /^(grep|search|find)\\b/i.test(t) && t.toLowerCase() !== pattern.toLowerCase();
+   // Read / List / Execute are capitalised. A lowercase grep title is rebuilt.
+   var lowerTitle = t.toLowerCase();
+   var verb = t.indexOf('Grep ') === 0 && t !== pattern;
+   if (!verb) verb = (lowerTitle.indexOf('search ') === 0 || lowerTitle.indexOf('find ') === 0) && lowerTitle !== pattern.toLowerCase();
    if (verb) {
      if (pattern && (t.indexOf(pattern) >= 0 || t.indexOf(JSON.stringify(pattern).slice(1, -1)) >= 0)) return true;
      if (scope && t.indexOf(scope) >= 0) return true;

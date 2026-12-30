@@ -263,7 +263,7 @@ suite('CursorToolEnricher', () => {
         path: '/Users/me/src',
         pattern: 'ChatWebviewProvider',
       }),
-      'grep "ChatWebviewProvider" /Users/me/src',
+      'Grep "ChatWebviewProvider" /Users/me/src',
     );
     assert.strictEqual(
       formatCursorEnrichedTitle('Glob', {
@@ -300,7 +300,7 @@ suite('CursorToolEnricher', () => {
     assert.strictEqual(read!.title, 'Read /tmp/x.ts');
     assert.deepStrictEqual(read!.locations, [{ path: '/tmp/x.ts' }]);
     const grep = map.get('call-def');
-    assert.strictEqual(grep!.title, 'grep "foo" /tmp');
+    assert.strictEqual(grep!.title, 'Grep "foo" /tmp');
   });
 
   test('formatCursorEnrichedTitle grep uses glob when path missing', () => {
@@ -309,7 +309,7 @@ suite('CursorToolEnricher', () => {
         pattern: 'memory',
         glob: '**/*memory*',
       }),
-      'grep "memory" **/*memory*',
+      'Grep "memory" **/*memory*',
     );
   });
 
@@ -368,7 +368,7 @@ suite('CursorToolEnricher', () => {
       const grep = lookupEnriched(map, grepId);
       assert.ok(grep, 'prefix LIKE query must find the Grep tool');
       assert.strictEqual(grep!.toolName, 'Grep');
-      assert.strictEqual(grep!.title, 'grep "needle" /tmp');
+      assert.strictEqual(grep!.title, 'Grep "needle" /tmp');
       const read = lookupEnriched(map, readId);
       assert.ok(read, 'sibling Read in the same batch blob must be indexed too');
       assert.strictEqual(read!.toolName, 'Read');
@@ -518,7 +518,7 @@ suite('CursorToolEnricher', () => {
     const grep = lookupEnriched(map, `call-aaa-2\n${fc}_1`);
     assert.ok(grep);
     assert.strictEqual(grep!.toolName, 'Grep');
-    assert.ok(grep!.title.includes('grep'));
+    assert.ok(grep!.title.includes('Grep'));
     // Truncated fc without _N must not steal the sibling Read tool.
     const truncated = lookupEnriched(map, `call-aaa-2\n${fc}`);
     assert.ok(truncated);

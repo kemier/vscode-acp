@@ -295,9 +295,9 @@ export function formatSearchToolTitle(rawInput: unknown): string {
   if (pattern) {
     const scope = stringField(ri, ['path', 'file_path', 'filePath', 'target_directory']) || stringField(ri, ['glob']);
     if (scope) {
-      return `grep ${JSON.stringify(pattern)} ${scope}`;
+      return `Grep ${JSON.stringify(pattern)} ${scope}`;
     }
-    return `grep ${JSON.stringify(pattern)}`;
+    return `Grep ${JSON.stringify(pattern)}`;
   }
   const target = listTarget(ri);
   return target ? `List \`${target}\`` : '';
@@ -337,7 +337,17 @@ function searchTitleAlreadyDescribes(title: string, rawInput: unknown): boolean 
   if (/^List\s+`/.test(t) && scope && t.includes(scope)) {
     return true;
   }
-  if (/^(grep|search|find)\b/i.test(t) && t.toLowerCase() !== pattern.toLowerCase()) {
+  // Read / List / Execute are capitalised. A lowercase `grep` title is rebuilt
+  // so the verb matches the other rows.
+  if (/^Grep\b/.test(t) && t !== pattern) {
+    if (pattern && (t.includes(pattern) || t.includes(JSON.stringify(pattern).slice(1, -1)))) {
+      return true;
+    }
+    if (scope && t.includes(scope)) {
+      return true;
+    }
+  }
+  if (/^(search|find)\b/i.test(t) && t.toLowerCase() !== pattern.toLowerCase()) {
     if (pattern && (t.includes(pattern) || t.includes(JSON.stringify(pattern).slice(1, -1)))) {
       return true;
     }

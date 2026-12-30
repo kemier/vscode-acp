@@ -283,9 +283,9 @@ export function formatCursorEnrichedTitle(
   }
   if (lower === 'grep' || lower === 'rg' || lower === 'search') {
     const scope = extractSearchScope(args);
-    if (pattern && scope) {return `grep ${JSON.stringify(pattern)} ${scope}`;}
-    if (pattern) {return `grep ${JSON.stringify(pattern)}`;}
-    if (scope) {return `grep ${scope}`;}
+    if (pattern && scope) {return `Grep ${JSON.stringify(pattern)} ${scope}`;}
+    if (pattern) {return `Grep ${JSON.stringify(pattern)}`;}
+    if (scope) {return `Grep ${scope}`;}
     return fallbackTitle || 'grep';
   }
   if (lower === 'glob' || lower === 'find' || lower === 'listdir' || lower === 'list_dir') {

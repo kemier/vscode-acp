@@ -277,7 +277,7 @@ suite('tool-call title normalization', () => {
     test('a grep stub is not collapsed to the search folder name', () => {
       assert.strictEqual(
         cleanAgentToolTitle('grep', CWD, grepInput),
-        'grep "isCursorStubToolTitle" /Users/zaedinzeng/projects/vscode-acp/src',
+        'Grep "isCursorStubToolTitle" /Users/zaedinzeng/projects/vscode-acp/src',
       );
     });
 
@@ -286,7 +286,7 @@ suite('tool-call title normalization', () => {
       // path replaced it with the basename `src`.
       assert.strictEqual(
         cleanAgentToolTitle('isCursorStubToolTitle', CWD, grepInput),
-        'grep "isCursorStubToolTitle" /Users/zaedinzeng/projects/vscode-acp/src',
+        'Grep "isCursorStubToolTitle" /Users/zaedinzeng/projects/vscode-acp/src',
       );
     });
 
@@ -296,7 +296,7 @@ suite('tool-call title normalization', () => {
           pattern: 'cleanAgentToolTitle',
           path: '/Users/zaedinzeng/projects/vscode-acp/src/ui/ChatWebviewProvider.ts',
         }),
-        'grep "cleanAgentToolTitle" /Users/zaedinzeng/projects/vscode-acp/src/ui/ChatWebviewProvider.ts',
+        'Grep "cleanAgentToolTitle" /Users/zaedinzeng/projects/vscode-acp/src/ui/ChatWebviewProvider.ts',
       );
     });
 
@@ -307,7 +307,7 @@ suite('tool-call title normalization', () => {
           pattern,
           path: '/Users/zaedinzeng/projects/vscode-acp/src/test',
         }),
-        `grep ${JSON.stringify(pattern)} /Users/zaedinzeng/projects/vscode-acp/src/test`,
+        `Grep ${JSON.stringify(pattern)} /Users/zaedinzeng/projects/vscode-acp/src/test`,
       );
     });
 
@@ -318,14 +318,33 @@ suite('tool-call title normalization', () => {
           pattern: "'List '",
           path: '/Users/zaedinzeng/projects/vscode-acp/dist/extension.js',
         }),
-        'grep "\'List \'" /Users/zaedinzeng/projects/vscode-acp/dist/extension.js',
+        'Grep "\'List \'" /Users/zaedinzeng/projects/vscode-acp/dist/extension.js',
       );
       assert.strictEqual(
         cleanAgentToolTitle('List ', CWD, {
           pattern: "'List '",
           path: '/Users/zaedinzeng/projects/vscode-acp/dist/extension.js',
         }),
-        'grep "\'List \'" /Users/zaedinzeng/projects/vscode-acp/dist/extension.js',
+        'Grep "\'List \'" /Users/zaedinzeng/projects/vscode-acp/dist/extension.js',
+      );
+    });
+
+    test('a lowercase grep title is capitalised to match Read and List', () => {
+      assert.strictEqual(
+        cleanAgentToolTitle(
+          'grep "isCursorStubToolTitle" /Users/zaedinzeng/projects/vscode-acp/src',
+          CWD,
+          grepInput,
+        ),
+        'Grep "isCursorStubToolTitle" /Users/zaedinzeng/projects/vscode-acp/src',
+      );
+      assert.strictEqual(
+        cleanAgentToolTitle(
+          'Grep "isCursorStubToolTitle" /Users/zaedinzeng/projects/vscode-acp/src',
+          CWD,
+          grepInput,
+        ),
+        'Grep "isCursorStubToolTitle" /Users/zaedinzeng/projects/vscode-acp/src',
       );
     });
 
