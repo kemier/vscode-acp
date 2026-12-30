@@ -38,6 +38,8 @@ import { RequestError } from '@agentclientprotocol/sdk';
 
 import { AgentManager } from './AgentManager';
 import { ConnectionManager, ConnectionInfo } from './ConnectionManager';
+import { isCursorAgentName } from './CursorToolEnricher';
+import { PermissionHandler } from '../handlers/PermissionHandler';
 import { SessionUpdateHandler } from '../handlers/SessionUpdateHandler';
 import { SessionHistoryStore } from './SessionHistoryStore';
 import { getAgentConfig, getAgentConfigs, resolveAgentConfigKey } from '../config/AgentConfig';
@@ -79,7 +81,19 @@ export interface SessionInfo {
    *  provided by the agent). Prevents setModel from routing to
    *  setConfigOption (which would cause infinite recursion). */
   synthesizedConfigOptions?: boolean;
+  /**
+   * Cursor/grok Full access for this session only. True means the agent was
+   * put in always-approve and the client auto-approves this session's
+   * permission prompts. Undefined means the user has not chosen, so the
+   * agent keeps whatever permission mode the session already has.
+   */
+  fullAccess?: boolean;
 }
+
+/** Client-only composer option. Not a session mode and not sent to the agent. */
+export const FULL_ACCESS_CONFIG_ID = 'full_access';
+export const FULL_ACCESS_ON = 'full_access';
+export const FULL_ACCESS_OFF = 'ask';
 
 /**
  * Discovery flags for an agent, derived from `initialize.agentCapabilities`.
@@ -439,6 +453,9 @@ export class SessionManager extends EventEmitter {
     private readonly sessionUpdateHandler: SessionUpdateHandler,
   ) {
     super();
+    // Permission requests arrive on the connection, which does not know the
+    // session's Full access choice. Answer from the live session map.
+    PermissionHandler.isSessionFullAccess = (sessionId) => this.sessions.get(sessionId)?.fullAccess === true;
   }
 
   /** Wire in the persistent session-history store (called once at startup). */
@@ -1582,6 +1599,12 @@ export class SessionManager extends EventEmitter {
       return null;
     }
 
+    // Full access is a client permission switch. The agent has no such
+    // config id, and it is not a session mode.
+    if (configId === FULL_ACCESS_CONFIG_ID) {
+      return this.setSessionFullAccess(session, value);
+    }
+
     const connInfo = this.connectionManager.getConnection(session.agentId);
     if (!connInfo) {
       return null;
@@ -1740,6 +1763,9 @@ export class SessionManager extends EventEmitter {
       case 'collaboration_mode':
       case 'plan_mode':
         this.historyStore.setCollaborationMode(agentName, sessionId, value);
+        break;
+      case FULL_ACCESS_CONFIG_ID:
+        this.historyStore.setFullAccess(agentName, sessionId, value === FULL_ACCESS_ON);
         break;
       default:
         // Unknown config option — nothing to persist.
@@ -1942,6 +1968,7 @@ export class SessionManager extends EventEmitter {
     // the flag so setModel knows it can route through setConfigOption.
     session.synthesizedConfigOptions = synthesized;
     this.attachLegacyModeOption(session);
+    this.attachFullAccessOption(session);
     this.emit('config-options-changed', sessionId, session.configOptions);
   }
 
@@ -2006,6 +2033,124 @@ export class SessionManager extends EventEmitter {
     log(
       `attachLegacyModeOption: added mode picker (${available.map((mode) => mode.id).join(', ')}) for session ${session.sessionId}`,
     );
+  }
+
+  /**
+   * Cursor/grok always-approve is a permission switch, not a fourth mode.
+   * Agent, Plan, and Ask stay on the mode picker; this control sits beside it.
+   */
+  private attachFullAccessOption(session: SessionInfo): void {
+    const options = session.configOptions;
+    if (!options || options.length === 0) {
+      return;
+    }
+    if (!this.supportsSessionYolo(session)) {
+      return;
+    }
+    const currentValue = session.fullAccess === true ? FULL_ACCESS_ON : FULL_ACCESS_OFF;
+    const existing = options.find((option) => option.id === FULL_ACCESS_CONFIG_ID);
+    if (existing) {
+      existing.currentValue = currentValue;
+      return;
+    }
+    const fullAccessOption = {
+      id: FULL_ACCESS_CONFIG_ID,
+      category: 'permission',
+      name: 'Permission',
+      description: 'Ask before tool calls, or allow this session without prompts',
+      type: 'select',
+      synthesized: true,
+      currentValue,
+      options: [
+        {
+          value: FULL_ACCESS_OFF,
+          name: 'Permissions',
+          description: 'Ask before tool calls that need approval',
+        },
+        {
+          value: FULL_ACCESS_ON,
+          name: 'Full access',
+          description: 'Skip ordinary permission prompts for this session. Deny rules and hooks still apply.',
+        },
+      ],
+    };
+    const modeIndex = options.findIndex((option) => option.id === 'mode' || option.category === 'mode');
+    const insertAt = modeIndex >= 0 ? modeIndex + 1 : 0;
+    session.configOptions = [
+      ...options.slice(0, insertAt),
+      fullAccessOption as SessionConfigOption,
+      ...options.slice(insertAt),
+    ];
+    log(`attachFullAccessOption: added Full access picker for session ${session.sessionId}`);
+  }
+
+  /** True for the grok agent-host behind Cursor, which accepts `_meta.yoloMode`. */
+  private supportsSessionYolo(session: SessionInfo): boolean {
+    if (isCursorAgentName(session.agentName) || isCursorAgentName(session.agentDisplayName)) {
+      return true;
+    }
+    if (/grok/i.test(session.agentName) || /grok/i.test(session.agentDisplayName)) {
+      return true;
+    }
+    return (session.availableCommands || []).some((command) => command.name === 'always-approve');
+  }
+
+  /**
+   * Saved Full access choice. Undefined means the user never chose, so load
+   * and resume must not send `yoloMode` and must leave the agent's current
+   * permission mode alone.
+   */
+  private savedFullAccess(agentName: string, sessionId: string): boolean | undefined {
+    const saved = this.historyStore?.get(agentName, sessionId)?.fullAccess;
+    if (saved === true || saved === false) {
+      return saved;
+    }
+    return undefined;
+  }
+
+  private yoloMetaFor(agentName: string, sessionId: string): { yoloMode: boolean } | undefined {
+    const saved = this.savedFullAccess(agentName, sessionId);
+    if (saved === undefined) {
+      return undefined;
+    }
+    return { yoloMode: saved };
+  }
+
+  /**
+   * Turn always-approve on or off for a live session. `session/resume` applies
+   * `_meta.yoloMode` without replaying the conversation. A failure is thrown:
+   * the picker must not claim Full access when the agent did not change.
+   */
+  private async setSessionFullAccess(session: SessionInfo, value: string): Promise<SessionConfigOption[] | null> {
+    if (value !== FULL_ACCESS_ON && value !== FULL_ACCESS_OFF) {
+      throw new Error(`Unknown Full access value: ${value}`);
+    }
+    if (!this.supportsSessionYolo(session)) {
+      throw new Error(`Agent "${session.agentName}" does not support Full access`);
+    }
+    const enabled = value === FULL_ACCESS_ON;
+    const connInfo = this.connectionManager.getConnection(session.agentId);
+    if (!connInfo) {
+      throw new Error(`No connection for session ${session.sessionId}`);
+    }
+    const caps = this.capabilities.get(session.agentName);
+    if (!caps?.resume) {
+      throw new Error(`Agent "${session.agentName}" does not support session/resume, which Full access uses to set always-approve`);
+    }
+    await connInfo.connection.resumeSession({
+      sessionId: session.sessionId,
+      cwd: session.cwd,
+      mcpServers: this.jevMcpServersFor(session.agentName),
+      _meta: { yoloMode: enabled },
+    });
+    session.fullAccess = enabled;
+    this.persistConfigValue(session, FULL_ACCESS_CONFIG_ID, value);
+    if (session.configOptions && session.configOptions.length > 0) {
+      this.attachFullAccessOption(session);
+      this.emit('config-options-changed', session.sessionId, session.configOptions);
+    }
+    log(`setSessionFullAccess: session ${session.sessionId} fullAccess=${enabled}`);
+    return session.configOptions;
   }
 
   /**
@@ -2298,6 +2443,15 @@ export class SessionManager extends EventEmitter {
       return;
     }
     session.availableCommands = commands;
+    // always-approve can arrive after the first configOptions push. Attach the
+    // Full access picker then, for an agent whose name did not already identify it.
+    if (session.configOptions && session.configOptions.length > 0) {
+      const before = session.configOptions.length;
+      this.attachFullAccessOption(session);
+      if ((session.configOptions?.length ?? 0) !== before) {
+        this.emit('config-options-changed', sessionId, session.configOptions);
+      }
+    }
     this.emit('available-commands-changed', sessionId, commands);
   }
 
@@ -2912,6 +3066,10 @@ export class SessionManager extends EventEmitter {
     if (histEntry?.title) {
       placeholder.title = histEntry.title;
     }
+    const savedFullAccess = this.savedFullAccess(agentName, sessionId);
+    if (savedFullAccess !== undefined) {
+      placeholder.fullAccess = savedFullAccess;
+    }
     this.sessions.set(sessionId, placeholder);
     otelSessionStart(sessionId, placeholder.agentName, placeholder.cwd ?? '');
     this.drainPending(placeholder);
@@ -2929,10 +3087,12 @@ export class SessionManager extends EventEmitter {
     this.emit('session-load-start', sessionId, agentName);
 
     try {
+      const yoloMeta = this.yoloMetaFor(agentName, sessionId);
       const response = await conn.connection.loadSession({
         sessionId,
         cwd,
         mcpServers: this.jevMcpServersFor(agentName),
+        ...(yoloMeta ? { _meta: yoloMeta } : {}),
       });
       if (this.wasSessionLoadCancelled(sessionId)) {
         this.clearSessionLoadCancelled(sessionId);
@@ -3126,10 +3286,12 @@ export class SessionManager extends EventEmitter {
 
     let response: any;
     try {
+      const yoloMeta = this.yoloMetaFor(agentName, sessionId);
       response = await conn.connection.resumeSession({
         sessionId,
         mcpServers: this.jevMcpServersFor(agentName),
         cwd,
+        ...(yoloMeta ? { _meta: yoloMeta } : {}),
       });
     } catch (e: any) {
       const errData = (e as any)?.data;
@@ -3159,6 +3321,10 @@ export class SessionManager extends EventEmitter {
     const histEntry = this.historyStore?.get(agentName, sessionId);
     if (histEntry?.title) {
       sessionInfo.title = histEntry.title;
+    }
+    const savedFullAccess = this.savedFullAccess(agentName, sessionId);
+    if (savedFullAccess !== undefined) {
+      sessionInfo.fullAccess = savedFullAccess;
     }
     this.sessions.set(sessionId, sessionInfo);
     otelSessionStart(sessionId, sessionInfo.agentName, sessionInfo.cwd);

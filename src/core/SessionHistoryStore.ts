@@ -28,6 +28,11 @@ export interface PersistedSessionEntry {
   reasoningEffort?: string;
   /** Last-selected collaboration/plan mode (e.g. "plan", "default", "agent"). */
   collaborationMode?: string;
+  /**
+   * Cursor/grok Full access for this session. Absent until the user chooses.
+   * True restores always-approve; false restores ask.
+   */
+  fullAccess?: boolean;
   /** First user prompt of the session, used as a label fallback (truncated). */
   firstPrompt?: string;
   /** ISO timestamp when the session was first observed. */
@@ -220,6 +225,31 @@ export class SessionHistoryStore {
       delete entry.collaborationMode;
     } else {
       entry.collaborationMode = mode;
+    }
+    void this.workspaceState.update(STATE_KEY, { version: 1, entries: this.entries });
+  }
+
+  /** Persist the Full access choice for a session. */
+  setFullAccess(agentName: string, sessionId: string, enabled: boolean | null | undefined): void {
+    if (enabled === undefined) {
+      return;
+    }
+    let entry = this.get(agentName, sessionId);
+    if (!entry) {
+      const now = new Date().toISOString();
+      entry = {
+        agentName,
+        cwd: '',
+        sessionId,
+        createdAt: now,
+        lastActiveAt: now,
+      };
+      this.entries.push(entry);
+    }
+    if (enabled === null) {
+      delete entry.fullAccess;
+    } else {
+      entry.fullAccess = enabled;
     }
     void this.workspaceState.update(STATE_KEY, { version: 1, entries: this.entries });
   }

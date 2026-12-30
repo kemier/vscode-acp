@@ -15146,6 +15146,7 @@ if (welcomeConnectAgent) welcomeConnectAgent.addEventListener('click', () => {
    function iconForCategory(cat) {
      switch (cat) {
        case 'mode': return '⚡';
+       case 'permission': return '🔓';
        case 'collaboration_mode': return '📋';
        case 'model': return '🧠';
        case 'thought_level': return '💭';
@@ -26153,10 +26154,10 @@ function updateAttachButtonVisibility(promptCaps, modelImageSupport) {
         case 'config_option_update': {
           // Server pushed a full configOptions replacement. The raw list
           // never contains client-synthesized options — the extension host
-          // attaches the legacy mode picker for Cursor AFTER intercepting
-          // this update — so carry them over, or the mode chip vanishes on
-          // every push (the raw forward is posted after configOptionsUpdate
-          // and would otherwise win).
+          // attaches the legacy mode picker and the Full access picker for
+          // Cursor AFTER intercepting this update — so carry them over, or
+          // those chips vanish on every push (the raw forward is posted after
+          // configOptionsUpdate and would otherwise win).
           var rawConfigOptions = update.configOptions || [];
           var keptSynthesized = configOptions.filter(function (o) {
             return o && o.synthesized && !rawConfigOptions.some(function (n) {

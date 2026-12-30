@@ -242,6 +242,13 @@ function optionLabel(option: { name?: unknown; optionId?: unknown }): string {
 }
 
 export class PermissionHandler {
+  /**
+   * Session-scoped Full access. Set by SessionManager. When it returns true,
+   * this session's permission prompts are auto-approved even if the global
+   * setting is ask or remember.
+   */
+  static isSessionFullAccess: ((sessionId: string) => boolean) | null = null;
+
   private pendingPermissionQueue: Array<{
     params: RequestPermissionRequest;
     resolve: (response: RequestPermissionResponse) => void;
@@ -400,6 +407,13 @@ export class PermissionHandler {
 
     // Fast path: allowAll auto-approves everything
     if (autoApprove === 'allowAll') {
+      return this.handleAutoApproveAll(params);
+    }
+
+    // Full access is per session. The global setting stays ask/remember.
+    const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
+    if (sessionId && PermissionHandler.isSessionFullAccess?.(sessionId)) {
+      log(`Auto-approving (session Full access): ${params.toolCall?.title || sessionId}`);
       return this.handleAutoApproveAll(params);
     }
 

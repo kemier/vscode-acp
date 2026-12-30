@@ -129,6 +129,7 @@
     "out/test/planBarTitle.test.js",
     "out/test/kiroTodoListPlanBar.test.js",
     "out/test/synthesizedModePicker.test.js",
+    "out/test/fullAccessPicker.test.js",
     "out/test/tildeEscape.test.js",
     "out/test/jevJudgeTool.test.js",
     "out/test/terminalHandler.test.js",
