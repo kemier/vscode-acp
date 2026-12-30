@@ -19307,6 +19307,77 @@ function commitCurrentTextSegment(opts) {
    return '';
  }
 
+ function searchPatternFromRawInput(rawInput) {
+   if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return '';
+   var pattern = rawInput.pattern || rawInput.query || rawInput.regex || '';
+   if (typeof pattern !== 'string') pattern = String(pattern || '');
+   return pattern.trim();
+ }
+
+ /** Listing calls use target_directory. Grep may also carry a glob filter, so a pattern wins. */
+ function listTargetFromRawInput(rawInput) {
+   if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return '';
+   if (searchPatternFromRawInput(rawInput) || rawInput.command || rawInput.target_file) return '';
+   var target = rawInput.target_directory || rawInput.glob_pattern || rawInput.globPattern || rawInput.glob || '';
+   if (typeof target !== 'string') target = String(target || '');
+   return target.trim();
+ }
+
+ function isSearchToolRawInput(rawInput) {
+   return !!(searchPatternFromRawInput(rawInput) || listTargetFromRawInput(rawInput));
+ }
+
+ function formatSearchTitleFromRawInput(rawInput, locations) {
+   var pattern = searchPatternFromRawInput(rawInput);
+   if (pattern) return formatSearchStubTitle('', '', rawInput, locations);
+   var target = listTargetFromRawInput(rawInput);
+   if (!target && locations && locations.length && locations[0] && locations[0].path) {
+     target = String(locations[0].path);
+   }
+   if (!target) return '';
+   var tick = String.fromCharCode(96);
+   return 'List ' + tick + target + tick;
+ }
+
+ function unquoteToolTitle(title) {
+   var t = String(title || '').trim();
+   if (t.length >= 2) {
+     var first = t.charAt(0);
+     var last = t.charAt(t.length - 1);
+     if ((first === "'" && last === "'") || (first === '"' && last === '"')) return t.slice(1, -1);
+   }
+   return t;
+ }
+
+ function searchTitleAlreadyDescribes(title, rawInput) {
+   var t = String(title || '').trim();
+   if (!t) return false;
+   var pattern = searchPatternFromRawInput(rawInput);
+   if (pattern && (t === pattern || unquoteToolTitle(t) === pattern || t === unquoteToolTitle(pattern))) return false;
+   var scope = pattern ? pathFromToolRawInput(rawInput) : listTargetFromRawInput(rawInput);
+   if (scope) {
+     var base = scope.replace(/[\\\\/]+$/, '').split(/[\\\\/]/).pop();
+     if (base && t === base) return false;
+   }
+   var tick = String.fromCharCode(96);
+   if (t.indexOf('List ' + tick) === 0 && scope && t.indexOf(scope) >= 0) return true;
+   var verb = /^(grep|search|find)\\b/i.test(t) && t.toLowerCase() !== pattern.toLowerCase();
+   if (verb) {
+     if (pattern && (t.indexOf(pattern) >= 0 || t.indexOf(JSON.stringify(pattern).slice(1, -1)) >= 0)) return true;
+     if (scope && t.indexOf(scope) >= 0) return true;
+   }
+   return false;
+ }
+
+ /** Rebuild a grep/list row whose saved title is only the pattern, the folder name, or "List". */
+ function recoverSearchToolTitle(title, rawInput, locations) {
+   if (!isSearchToolRawInput(rawInput)) return '';
+   var formatted = formatSearchTitleFromRawInput(rawInput, locations);
+   if (!formatted) return '';
+   if (searchTitleAlreadyDescribes(title, rawInput)) return '';
+   return formatted;
+ }
+
  function isGenericEditTitle(title) {
    var s = String(title || '').trim().toLowerCase();
    return !s || s === 'edit' || s === 'edit file' || s === 'edit files' ||
@@ -19430,6 +19501,12 @@ function commitCurrentTextSegment(opts) {
      var baseEdit = path.split('/').pop() || path;
      if (tl.indexOf(String(baseEdit).toLowerCase()) >= 0) return 'Edit ' + path;
    }
+
+   // Restored grep rows were saved as the pattern or the last path segment, and
+   // a quoted pattern such as 'List ' was unwrapped to "List ". Rebuild those
+   // from rawInput so the row still shows the verb, pattern, and scope.
+   var recoveredSearch = recoverSearchToolTitle(t, rawInput, locations);
+   if (recoveredSearch) return recoveredSearch;
 
    // Bare shell tool names (e.g. legacy Codex "shell_command") add no display
    // text on their own — substitute the command from rawInput so replayed /

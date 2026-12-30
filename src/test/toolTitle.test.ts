@@ -1,6 +1,6 @@
 import * as assert from 'assert';
 
-import { cleanAgentToolTitle, stripShellPrefix } from '../utils/toolTitle';
+import { cleanAgentToolTitle, recoverSearchToolTitle, stripShellPrefix } from '../utils/toolTitle';
 
 /**
  * Tool-call title normalization.
@@ -265,5 +265,92 @@ suite('tool-call title normalization', () => {
       cleanAgentToolTitle('shell', undefined, { command: 'git add -A' }),
       'git add -A',
     );
+  });
+
+  suite('grep and list titles keep the verb, pattern, and scope', () => {
+    const grepInput = {
+      pattern: 'isCursorStubToolTitle',
+      path: '/Users/zaedinzeng/projects/vscode-acp/src',
+      glob: '*.ts',
+    };
+
+    test('a grep stub is not collapsed to the search folder name', () => {
+      assert.strictEqual(
+        cleanAgentToolTitle('grep', CWD, grepInput),
+        'grep "isCursorStubToolTitle" /Users/zaedinzeng/projects/vscode-acp/src',
+      );
+    });
+
+    test('a short pattern title is not treated as a bare tool name', () => {
+      // `isCursorStubToolTitle` is one spaceless token, so the old bare-name
+      // path replaced it with the basename `src`.
+      assert.strictEqual(
+        cleanAgentToolTitle('isCursorStubToolTitle', CWD, grepInput),
+        'grep "isCursorStubToolTitle" /Users/zaedinzeng/projects/vscode-acp/src',
+      );
+    });
+
+    test('a basename-only title is rebuilt from the pattern and path', () => {
+      assert.strictEqual(
+        cleanAgentToolTitle('ChatWebviewProvider.ts', CWD, {
+          pattern: 'cleanAgentToolTitle',
+          path: '/Users/zaedinzeng/projects/vscode-acp/src/ui/ChatWebviewProvider.ts',
+        }),
+        'grep "cleanAgentToolTitle" /Users/zaedinzeng/projects/vscode-acp/src/ui/ChatWebviewProvider.ts',
+      );
+    });
+
+    test('a pattern-only title is rebuilt with the verb and path', () => {
+      const pattern = 'startsWith\\("\'"\\)|stripShellPrefix';
+      assert.strictEqual(
+        cleanAgentToolTitle(pattern, CWD, {
+          pattern,
+          path: '/Users/zaedinzeng/projects/vscode-acp/src/test',
+        }),
+        `grep ${JSON.stringify(pattern)} /Users/zaedinzeng/projects/vscode-acp/src/test`,
+      );
+    });
+
+    test("a quoted pattern is not unwrapped into the bare word List", () => {
+      assert.strictEqual(stripShellPrefix("'List '"), "'List '");
+      assert.strictEqual(
+        cleanAgentToolTitle("'List '", CWD, {
+          pattern: "'List '",
+          path: '/Users/zaedinzeng/projects/vscode-acp/dist/extension.js',
+        }),
+        'grep "\'List \'" /Users/zaedinzeng/projects/vscode-acp/dist/extension.js',
+      );
+      assert.strictEqual(
+        cleanAgentToolTitle('List ', CWD, {
+          pattern: "'List '",
+          path: '/Users/zaedinzeng/projects/vscode-acp/dist/extension.js',
+        }),
+        'grep "\'List \'" /Users/zaedinzeng/projects/vscode-acp/dist/extension.js',
+      );
+    });
+
+    test('an already descriptive list title is left alone', () => {
+      const title = 'List `/Users/zaedinzeng/projects/vscode-acp/src`';
+      assert.strictEqual(
+        cleanAgentToolTitle(title, CWD, { target_directory: '/Users/zaedinzeng/projects/vscode-acp/src' }),
+        title,
+      );
+      assert.strictEqual(recoverSearchToolTitle(title, { target_directory: '/Users/zaedinzeng/projects/vscode-acp/src' }), '');
+    });
+
+    test('a list stub is titled with the directory', () => {
+      assert.strictEqual(
+        cleanAgentToolTitle('glob', CWD, { target_directory: '/Users/zaedinzeng/projects/vscode-acp/src' }),
+        'List `/Users/zaedinzeng/projects/vscode-acp/src`',
+      );
+    });
+
+    test('a read path still collapses to the basename', () => {
+      assert.strictEqual(cleanAgentToolTitle('read', CWD, { path: '/a/b.ts' }), 'b.ts');
+    });
+
+    test('a login-shell wrapper still unwraps its quoted command', () => {
+      assert.strictEqual(stripShellPrefix("bash -lc 'cd /tmp && ls -la'", CWD), 'ls -la');
+    });
   });
 });

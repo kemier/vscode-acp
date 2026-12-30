@@ -67,8 +67,12 @@ function subdirOfCwd(target: string, cwd?: string): string | null {
  * nothing else to show.
  */
 export function stripShellPrefix(command: string, cwd?: string): string {
-  let withoutShell = command.replace(/^(?:\/bin\/)?(?:bash|zsh|sh)\s+(?:-[lc]+\s+)?/, '');
-  if (withoutShell.startsWith("'") && withoutShell.endsWith("'")) {
+  const strippedShell = command.replace(/^(?:\/bin\/)?(?:bash|zsh|sh)\s+(?:-[lc]+\s+)?/, '');
+  let withoutShell = strippedShell;
+  // Unwrap quotes only when a login-shell wrapper was actually removed.
+  // A grep pattern such as `'List '` also starts and ends with a quote;
+  // unwrapping every such title turned that row into the bare word `List`.
+  if (strippedShell !== command && withoutShell.startsWith("'") && withoutShell.endsWith("'")) {
     withoutShell = withoutShell.slice(1, -1);
   }
   const nl = withoutShell.indexOf('\n');
@@ -233,6 +237,137 @@ export function describeToolFromRawInput(rawInput: unknown): string {
   return '';
 }
 
+function asRawRecord(rawInput: unknown): Record<string, unknown> | null {
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+    return null;
+  }
+  return rawInput as Record<string, unknown>;
+}
+
+function stringField(ri: Record<string, unknown>, keys: string[]): string {
+  for (const key of keys) {
+    const value = ri[key];
+    if (typeof value === 'string' && value.trim()) {
+      return value.trim();
+    }
+  }
+  return '';
+}
+
+/** Grep calls carry a pattern. A `glob` field on those calls is only a file filter. */
+function grepPattern(ri: Record<string, unknown>): string {
+  return stringField(ri, ['pattern', 'query', 'regex']);
+}
+
+/**
+ * Directory listing / glob. Grep also sends `path`, so a listing is identified
+ * by `target_directory` (or a glob pattern) and the absence of a grep pattern.
+ */
+function listTarget(ri: Record<string, unknown>): string {
+  if (grepPattern(ri) || typeof ri.command === 'string' || typeof ri.target_file === 'string') {
+    return '';
+  }
+  return stringField(ri, ['target_directory', 'glob_pattern', 'globPattern', 'glob']);
+}
+
+export function isSearchToolRawInput(rawInput: unknown): boolean {
+  const ri = asRawRecord(rawInput);
+  if (!ri) {
+    return false;
+  }
+  return Boolean(grepPattern(ri) || listTarget(ri));
+}
+
+/**
+ * One-line title for a grep or directory listing.
+ *
+ * Cursor/Grok open these calls with a stub (`grep`) and later replace the title
+ * with the bare pattern. The host cleaner then treated a short pattern as a
+ * tool name and, because rawInput also has `path`, replaced it with the last
+ * path segment. The row has to keep the verb, the pattern, and the scope.
+ */
+export function formatSearchToolTitle(rawInput: unknown): string {
+  const ri = asRawRecord(rawInput);
+  if (!ri) {
+    return '';
+  }
+  const pattern = grepPattern(ri);
+  if (pattern) {
+    const scope = stringField(ri, ['path', 'file_path', 'filePath', 'target_directory']) || stringField(ri, ['glob']);
+    if (scope) {
+      return `grep ${JSON.stringify(pattern)} ${scope}`;
+    }
+    return `grep ${JSON.stringify(pattern)}`;
+  }
+  const target = listTarget(ri);
+  return target ? `List \`${target}\`` : '';
+}
+
+function unquoteTitle(title: string): string {
+  const t = title.trim();
+  if (t.length >= 2) {
+    const first = t[0];
+    const last = t[t.length - 1];
+    if ((first === "'" && last === "'") || (first === '"' && last === '"')) {
+      return t.slice(1, -1);
+    }
+  }
+  return t;
+}
+
+function searchTitleAlreadyDescribes(title: string, rawInput: unknown): boolean {
+  const ri = asRawRecord(rawInput);
+  if (!ri) {
+    return false;
+  }
+  const t = title.trim();
+  if (!t) {
+    return false;
+  }
+  const pattern = grepPattern(ri);
+  if (pattern && (t === pattern || unquoteTitle(t) === pattern || t === unquoteTitle(pattern))) {
+    return false;
+  }
+  const scope = pattern
+    ? stringField(ri, ['path', 'file_path', 'filePath', 'target_directory'])
+    : listTarget(ri);
+  if (scope && t === baseName(scope)) {
+    return false;
+  }
+  if (/^List\s+`/.test(t) && scope && t.includes(scope)) {
+    return true;
+  }
+  if (/^(grep|search|find)\b/i.test(t) && t.toLowerCase() !== pattern.toLowerCase()) {
+    if (pattern && (t.includes(pattern) || t.includes(JSON.stringify(pattern).slice(1, -1)))) {
+      return true;
+    }
+    if (scope && t.includes(scope)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Replace a degraded grep/list title with one that still shows the verb,
+ * pattern, and path. Returns '' when the incoming title is already descriptive
+ * or rawInput is not a search call, so the caller can keep its own title.
+ */
+export function recoverSearchToolTitle(title: string | null | undefined, rawInput: unknown): string {
+  if (!isSearchToolRawInput(rawInput)) {
+    return '';
+  }
+  const formatted = formatSearchToolTitle(rawInput);
+  if (!formatted) {
+    return '';
+  }
+  const raw = typeof title === 'string' ? title : '';
+  if (searchTitleAlreadyDescribes(raw, rawInput)) {
+    return '';
+  }
+  return formatted;
+}
+
 /**
  * Normalize an agent-supplied tool-call title for display.
  *
@@ -247,6 +382,19 @@ export function describeToolFromRawInput(rawInput: unknown): string {
  */
 export function cleanAgentToolTitle(title: string | null | undefined, cwd?: string, rawInput?: unknown): string {
   const raw = typeof title === 'string' ? title : '';
+  // Grep/list titles are not shell commands. A short pattern is also a single
+  // spaceless token, so the bare-name path below would otherwise replace it
+  // with the search directory's basename. Keep a title the agent already
+  // described; rewrite stubs, patterns, and basenames.
+  if (isSearchToolRawInput(rawInput)) {
+    const recovered = recoverSearchToolTitle(raw, rawInput);
+    if (recovered) {
+      return recovered;
+    }
+    if (raw.trim()) {
+      return raw;
+    }
+  }
   // Bare tool name → recover a description from rawInput.
   if (isBareToolName(raw)) {
     const cmd = commandFromRawInput(rawInput);
