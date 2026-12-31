@@ -147,6 +147,7 @@
     "out/test/streamingFoldKeepOpen.test.js",
     "out/test/sttNormalize.test.js",
     "out/test/contextBlockBuilder.test.js",
-    "out/test/logger.test.js"
+    "out/test/logger.test.js",
+    "out/test/parallelToolSpinner.test.js"
   ]
 }

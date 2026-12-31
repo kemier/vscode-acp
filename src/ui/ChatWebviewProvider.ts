@@ -16480,50 +16480,6 @@ if (welcomeConnectAgent) welcomeConnectAgent.addEventListener('click', () => {
       ' isCompacting=' + isCompacting + ' manual=' + manualCompacting);
   }
 
-  /**
-   * Cursor ACP rarely/never sends status:"completed" on tool_call_update —
-   * tools stay pending/running and keep spinning. When the model moves on
-   * (next tool / thought / message), mark prior plain tools completed so
-   * the spinner stops. Skips subagent crew parents (their stages own status).
-   */
-  function completeInFlightToolCalls(exceptId) {
-    if (isLoadingSession) return;
-    var changed = false;
-    for (var tid in toolCalls) {
-      if (!Object.prototype.hasOwnProperty.call(toolCalls, tid)) continue;
-      if (exceptId && toolCallIdsMatch(tid, exceptId)) continue;
-      var el = toolCalls[tid];
-      if (!el) continue;
-      if (el.getAttribute('data-subagent-crew') || el.getAttribute('data-claude-crew') ||
-          el.querySelector(':scope > .tc-stages')) {
-        continue;
-      }
-      var iconEl = el.querySelector(':scope > .tc-icon') || el.querySelector('.tc-icon');
-      if (!iconEl) continue;
-      if (iconEl.classList.contains('running') || iconEl.classList.contains('pending') ||
-          iconEl.classList.contains('in_progress')) {
-        iconEl.className = 'tc-icon completed';
-        iconEl.textContent = getStatusIcon('completed');
-        changed = true;
-      }
-    }
-    for (var hi = 0; hi < chatHistory.length; hi++) {
-      var item = chatHistory[hi];
-      if (!item || item.kind !== 'toolCall') continue;
-      if (exceptId && toolCallIdsMatch(item.toolCallId, exceptId)) continue;
-      if (item.status !== 'in_progress' && item.status !== 'running' && item.status !== 'pending') {
-        continue;
-      }
-      var raw = item.rawInput;
-      if (raw && typeof raw === 'object' && Array.isArray(raw.stages) && raw.stages.length > 0) {
-        continue;
-      }
-      item.status = 'completed';
-      changed = true;
-    }
-    if (changed) saveState();
-  }
-
     function setFoldExpanded(body, expanded) {
       if (!body) return;
       if (expanded) {
@@ -18988,11 +18944,6 @@ function commitCurrentTextSegment(opts) {
           message: '[WV-ADDTC] suppress nested child id=' + (toolCallId || '').slice(0, 12) + ' parent=' + String(parentToolUseId).slice(0, 12),
         });
         return;
-      }
-      // Cursor never emits status:"completed"; prior tools would spin forever.
-      // When the next tool starts, mark earlier plain tools done.
-      if (isCursorAgentSession() && !isLoadingSession) {
-        completeInFlightToolCalls(toolCallId);
       }
       vscode.postMessage({ type: 'debugLog', message: '[WV-ADDTC] title="' + String(title || '').replace(/\\s+/g, ' ').slice(0, 60) + '" id=' + (toolCallId || '').slice(0, 12) + ' chatHistoryLen BEFORE=' + chatHistory.length + ' currentAssistantTextLen=' + currentAssistantText.length + ' hasCurrentAssistantEl=' + !!currentAssistantEl });
       // Commit any in-progress thought BEFORE assistant text and tool call
@@ -25181,12 +25132,6 @@ function updateAttachButtonVisibility(promptCaps, modelImageSupport) {
      switch (type) {
     case 'agent_message_chunk': {
       const content = update.content;
-      // Cursor tools stay pending forever on the wire — when the model
-      // resumes with a message, prior plain tools are done.
-      if (isCursorAgentSession() && !isLoadingSession && content && content.type === 'text' &&
-          String(content.text || '').trim()) {
-        completeInFlightToolCalls(null);
-      }
       // Suppress "Effort configuration is currently not available on <model>"
       // messages from Kiro CLI when switching to a model that doesn't support
       // effort. These are slash-command responses, not part of the conversation.
@@ -25808,10 +25753,6 @@ function updateAttachButtonVisibility(promptCaps, modelImageSupport) {
                  String(content.text || '').length + ')');
                break;
              }
-           }
-           // Cursor: model thinking again means prior tools finished.
-           if (isCursorAgentSession() && !isLoadingSession && String(content.text || '').trim()) {
-             completeInFlightToolCalls(null);
            }
            currentThoughtText += content.text;
            // Don't mount an empty Thinking… card — it flashes then vanishes when
