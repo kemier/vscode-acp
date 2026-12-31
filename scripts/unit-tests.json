@@ -59,6 +59,7 @@
     "out/test/memoryRecallNoQuery.test.js",
     "out/test/failedTurnNoCapture.test.js",
     "out/test/messageQueue.test.js",
+    "out/test/queueReloadPersist.test.js",
     "out/test/composerQueueHint.test.js",
     "out/test/queueChipVisibility.test.js",
     "out/test/handleQueueExecutes.test.js",

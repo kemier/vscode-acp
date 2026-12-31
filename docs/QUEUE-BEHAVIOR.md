@@ -159,6 +159,14 @@ startedTurn, isProcessingNow)` encodes exactly this decision.
   turn ends (`promptEnd`), at which point `handleLocalSlashCommand` runs
   with `isProcessing=false` and starts the compaction turn.
 
+## 5. Reload Window keeps the queue for the resumed session
+
+Queued entries are stored in webview state under the session id. Reload Window
+destroys the live queue, then resume of that same session puts the entries back
+and drains them FIFO once the replay finishes and the session is idle. A
+different session does not receive them. An entry the agent already recorded
+during the interrupted turn is dropped so resume does not send it twice.
+
 ## Testing
 
 `messageQueue.test.ts` extracts the real `queueIsMutatingCommand`,

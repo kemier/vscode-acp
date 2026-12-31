@@ -7616,6 +7616,14 @@ let isCompacting = false;  // true while /compact is running
     // Each entry: { text: string, images: Array<{data:string,mimeType:string}>,
     //               clipboard?: { text: string } }
     let messageQueue = [];
+    // Queue entries keyed by session id. vscode.setState survives Reload Window;
+    // the live array does not. A resume of the same session puts that session's
+    // entries back. A different session shows only its own queue.
+    let messageQueueBySession = {};
+    let messageQueueSessionId = null;
+    // Session whose saved queue is still waiting for the matching resume.
+    // A transient connect to some other id must not delete it.
+    let pendingQueueRestoreSessionId = null;
     // Set by the composer's paste handler, cleared on send. Says the @clipboard mention in
     // the composer came from a PASTE rather than being typed, which lets the host attach it
     // mid-sentence: paste is unambiguous intent, and position is the only signal a typed
@@ -7956,12 +7964,94 @@ let isCompacting = false;  // true while /compact is running
       return split.rest;
     }
 
+    var messageQueuePersistReady = false;
+
+    function persistMessageQueue() {
+      if (!messageQueuePersistReady || !messageQueueSessionId) return;
+      var entries = snapshotMessageQueueEntries(messageQueue);
+      var parkedSend = pendingSendAfterCancel;
+      if (parkedSend) {
+        entries = snapshotMessageQueueEntries([parkedSend]).concat(entries);
+      }
+      if (entries.length) messageQueueBySession[messageQueueSessionId] = entries;
+      else delete messageQueueBySession[messageQueueSessionId];
+      var prev = vscode.getState() || {};
+      prev.messageQueueBySession = messageQueueBySession;
+      vscode.setState(prev);
+    }
+
+    function refreshRestoredQueueAttachments() {
+      for (var i = 0; i < messageQueue.length; i++) {
+        var entry = messageQueue[i];
+        if (!entry || !entry.restoredFromDisk) continue;
+        if (entry.clipboardToken && !(entry.clipboard && entry.clipboard.text)) {
+          vscode.postMessage({ type: 'resolveClipboardForQueue', token: entry.clipboardToken });
+        }
+        if (entry.selectionToken && !(entry.selections && entry.selections.length)) {
+          vscode.postMessage({ type: 'resolveSelectionsForQueue', token: entry.selectionToken });
+        }
+      }
+    }
+
+    function bindMessageQueueToSession(sessionId) {
+      if (!sessionId) return;
+      if (messageQueueSessionId && messageQueueSessionId !== sessionId) {
+        persistMessageQueue();
+        // Leaving a session drops its queue, matching the old chip behavior.
+        // The session still waiting to be resumed keeps its saved queue.
+        if (messageQueueSessionId !== pendingQueueRestoreSessionId) {
+          delete messageQueueBySession[messageQueueSessionId];
+        }
+      }
+      messageQueueSessionId = sessionId;
+      var saved = messageQueueBySession[sessionId];
+      messageQueue = saved ? snapshotMessageQueueEntries(saved) : [];
+      var droppedVideo = false;
+      var kept = [];
+      for (var i = 0; i < messageQueue.length; i++) {
+        var entry = messageQueue[i];
+        if (!entry) continue;
+        if (entry.restoredFromDisk && entry.videoAttached) {
+          entry.videoAttached = false;
+          droppedVideo = true;
+          var hasText = String(entry.text || '').trim().length > 0;
+          var hasImages = entry.images && entry.images.length > 0;
+          if (!hasText && !hasImages) continue;
+        }
+        kept.push(entry);
+      }
+      messageQueue = kept;
+      if (pendingQueueRestoreSessionId === sessionId) pendingQueueRestoreSessionId = null;
+      renderQueue();
+      refreshRestoredQueueAttachments();
+      if (droppedVideo && typeof showTransientNotice === 'function') {
+        showTransientNotice('A queued screen recording could not be restored after reload.');
+      }
+    }
+
+    function settleRestoredQueueAfterLoad() {
+      var needsSettle = false;
+      for (var i = 0; i < messageQueue.length; i++) {
+        if (messageQueue[i] && messageQueue[i].restoredFromDisk) { needsSettle = true; break; }
+      }
+      if (!needsSettle) return;
+      messageQueue = reconcileRestoredQueue(messageQueue, preLoadChatHistorySnapshot, chatHistory);
+      renderQueue();
+      vscode.postMessage({ type: 'debugLog', message: '[WV-QUEUE] restored queue after resume, remaining=' + messageQueue.length });
+    }
+
+    function drainRestoredQueueAfterLoad() {
+      if (replayHoldActive || isProcessing || isSendingPrompt || isCompacting || isClearing) return;
+      if (messageQueue.length > 0) drainQueue();
+    }
+
     function renderQueue() {
       if (!msgQueueEl) return;
       msgQueueEl.innerHTML = '';
       if (messageQueue.length === 0) {
         msgQueueLabelEl.style.display = 'none';
         msgQueueEl.style.display = 'none';
+        persistMessageQueue();
         return;
       }
       msgQueueLabelEl.style.display = 'block';
@@ -7972,6 +8062,7 @@ let isCompacting = false;  // true while /compact is running
       // case above is already covered by the .msg-queue:empty rule, so this only
       // ever needs to restore the stylesheet's own display value.
       msgQueueEl.style.display = 'flex';
+      persistMessageQueue();
       messageQueue.forEach((entry, index) => {
        const chip = document.createElement('div');
        chip.className = 'msg-queue-item';
@@ -9487,6 +9578,90 @@ function agentSupportsSteering(agentName) {
   return false;
 }
 
+/**
+ * Copy the fields a queued entry needs after Reload Window.
+ * Steer delivery flags are kept so resume can drop an entry the agent
+ * already stored, then clear the flags on whatever is still unsent.
+ */
+function snapshotMessageQueueEntries(entries) {
+  var out = [];
+  if (!entries || !entries.length) return out;
+  for (var i = 0; i < entries.length; i++) {
+    var e = entries[i];
+    if (!e) continue;
+    var copy = {
+      text: typeof e.text === 'string' ? e.text : '',
+      images: Array.isArray(e.images) ? e.images : [],
+      videoAttached: !!e.videoAttached,
+      queueId: e.queueId || '',
+      steered: !!e.steered,
+      steerPending: !!e.steerPending,
+      bubbleShown: !!e.bubbleShown,
+    };
+    if (e.restoredFromDisk) copy.restoredFromDisk = true;
+    if (e.clipboard && e.clipboard.text) copy.clipboard = { text: String(e.clipboard.text) };
+    if (Array.isArray(e.selections) && e.selections.length) copy.selections = e.selections;
+    if (e.clipboardToken) copy.clipboardToken = e.clipboardToken;
+    if (e.selectionToken) copy.selectionToken = e.selectionToken;
+    out.push(copy);
+  }
+  return out;
+}
+
+function countHistoryUserTexts(history) {
+  var counts = {};
+  if (!history || !history.length) return counts;
+  for (var i = 0; i < history.length; i++) {
+    var item = history[i];
+    if (!item || item.kind !== 'message' || item.role !== 'user') continue;
+    var key = String(item.text || '').trim();
+    if (!key) continue;
+    counts[key] = (counts[key] || 0) + 1;
+  }
+  return counts;
+}
+
+/**
+ * Drop restored entries the resumed transcript already contains.
+ *
+ * A plain queued entry was never sent, so an older user message with the
+ * same text does not remove it. A steered or already-shown entry is removed
+ * only when the replay gained a matching user message the pre-reload
+ * snapshot did not have, or when a shown bubble is still present in the
+ * replay. Survivors lose their steer flags so the drain sends them once.
+ */
+function reconcileRestoredQueue(entries, snapshotHistory, replayHistory) {
+  var snap = countHistoryUserTexts(snapshotHistory);
+  var replay = countHistoryUserTexts(replayHistory);
+  var kept = [];
+  if (!entries || !entries.length) return kept;
+  for (var i = 0; i < entries.length; i++) {
+    var e = entries[i];
+    if (!e) continue;
+    var key = String(e.text || '').trim();
+    var delivered = false;
+    if (e.steered || e.bubbleShown) {
+      var replayCount = replay[key] || 0;
+      var snapCount = snap[key] || 0;
+      if (key && replayCount > snapCount) {
+        delivered = true;
+        replay[key] = replayCount - 1;
+      } else if (e.bubbleShown && key && replayCount > 0 && replayCount >= snapCount) {
+        delivered = true;
+      }
+    }
+    if (delivered) continue;
+    var copy = snapshotMessageQueueEntries([e])[0];
+    if (!copy) continue;
+    copy.steered = false;
+    copy.steerPending = false;
+    copy.bubbleShown = false;
+    delete copy.restoredFromDisk;
+    kept.push(copy);
+  }
+  return kept;
+}
+
 function drainQueue() {
  if (messageQueue.length === 0) return false;
  // Send Now owns the next prompt — do not FIFO-steal earlier queue items
@@ -10704,6 +10879,7 @@ var end = displayText.length;
     // Usage is only ever reported live, so without persisting it a window reload
     // blanks the ring until the next model round-trip.
     tokenUsageBySession: tokenUsageBySession,
+    messageQueueBySession: messageQueueBySession,
   });
   // Debug: log saveState (only user messages)
   for (var _si = 0; _si < capped.length; _si++) {
@@ -10716,7 +10892,22 @@ var end = displayText.length;
 
   function restoreState() {
     const saved = vscode.getState();
-    if (!saved) return;
+    if (!saved) {
+      messageQueuePersistReady = true;
+      return;
+    }
+    if (saved.messageQueueBySession && typeof saved.messageQueueBySession === 'object') {
+      messageQueueBySession = {};
+      var savedQueueIds = Object.keys(saved.messageQueueBySession);
+      for (var sq = 0; sq < savedQueueIds.length; sq++) {
+        var savedQueueId = savedQueueIds[sq];
+        var savedEntries = snapshotMessageQueueEntries(saved.messageQueueBySession[savedQueueId]);
+        for (var se = 0; se < savedEntries.length; se++) savedEntries[se].restoredFromDisk = true;
+        if (savedEntries.length) messageQueueBySession[savedQueueId] = savedEntries;
+      }
+      pendingQueueRestoreSessionId = (saved.sessionState && saved.sessionState.sessionId) || saved.lastConnectedSessionId || null;
+    }
+    messageQueuePersistReady = true;
     // Usage first: the ring should be right from the first paint, not after the
     // next model round-trip (which is when the agent next reports usage).
     if (saved.tokenUsageBySession && typeof saved.tokenUsageBySession === 'object') {
@@ -14230,17 +14421,9 @@ if (welcomeConnectAgent) welcomeConnectAgent.addEventListener('click', () => {
      hasSentPrompt = false;
      hasSteeredThisTurn = false; steeredThisTurnCount = 0;
      isSendingPrompt = false;
-    // A session switch / reload must NOT carry the previous session's queued
-    // messages into the new session's queue. messageQueue is a webview-level
-    // array (never persisted) — if it still holds entries from the prior
-    // session (e.g. messages queued during a stuck auto-compaction), they
-    // would leak into the freshly-loaded session and show as stale queue
-    // chips with no way to drain them. Clear it here alongside the other
-    // per-session state resets.
-    if (messageQueue.length > 0) {
-      messageQueue = [];
-      renderQueue();
-    }
+    // Show only this session's queue. A reload resume of the same session
+    // puts the saved entries back; any other session gets its own queue.
+    bindMessageQueueToSession((sessionState && sessionState.sessionId) || messageQueueSessionId);
     // A hold belongs to the session it was typed in. Loading a DIFFERENT
     // session must not drain it into the new one — the text was meant for the
     // previous transcript. Drop it here; handleLoadSessionEnd only drains holds
@@ -14325,6 +14508,15 @@ if (welcomeConnectAgent) welcomeConnectAgent.addEventListener('click', () => {
      pendingResumeSends = [];
      vscode.postMessage({ type: 'debugLog', message:
        '[WV-RESUME-HOLD] draining ' + _heldSends.length + ' held prompt(s) after replay' });
+     // A queue restored from before the reload is older than anything typed
+     // during this load. Park the held prompts behind it so FIFO stays intact.
+     if (messageQueue.length > 0) {
+       for (var _hq = 0; _hq < _heldSends.length; _hq++) {
+         var _heldQueued = _heldSends[_hq];
+         queueMessage(_heldQueued.text || '', _heldQueued.images || [], !!_heldQueued.includeVideo);
+       }
+       return;
+     }
      for (var _hs = 0; _hs < _heldSends.length; _hs++) {
        var _heldSend = _heldSends[_hs];
        promptInput.value = _heldSend.text || '';
@@ -14449,7 +14641,9 @@ if (welcomeConnectAgent) welcomeConnectAgent.addEventListener('click', () => {
     }
     // Empty-replay early return used to skip the hold drain below — leaving
     // replayHoldActive stuck true (Claude "conversation was cleared" loads).
+    settleRestoredQueueAfterLoad();
     drainReplayHold();
+    drainRestoredQueueAfterLoad();
     return;
   }
   // After replay, chatHistory belongs to the loaded session.
@@ -14951,7 +15145,9 @@ if (welcomeConnectAgent) welcomeConnectAgent.addEventListener('click', () => {
      // after, so a prompt typed during the drain itself is not silently held
      // forever with no later drain to release it.
      // FIFO — the order the user typed them.
+     settleRestoredQueueAfterLoad();
      drainReplayHold();
+     drainRestoredQueueAfterLoad();
    }
 
    function handleSessionInfoUpdate(title) {
@@ -22327,21 +22523,11 @@ forceCollapseTurnFolds();
   hasSentPrompt = false;
   hasSteeredThisTurn = false; steeredThisTurnCount = 0;
   isSendingPrompt = false;
-  // A session switch / new-session connect must NOT carry the previous
-  // session's queued messages into the new session's queue. messageQueue is a
-  // webview-level array (never persisted) — if it still holds entries from the
-  // prior session (e.g. messages queued during a stuck auto-compaction), they
-  // would leak into the freshly-connected session and show as stale queue
-  // chips with no way to drain them. Clear it here alongside the other
-  // per-session state resets (mirrors handleLoadSessionStart).
-  if (messageQueue.length > 0) {
-    messageQueue = [];
-    renderQueue();
-  }
   // Capture the session ID that was active BEFORE this switch so
    // handleLoadSessionStart can label its chatHistory snapshot correctly.
    // sessionState is overwritten below, so we must grab the old value first.
    previousSessionId = (sessionState && sessionState.sessionId) || null;
+   bindMessageQueueToSession(session.sessionId);
    // If this is a brand-new session (e.g. temp session from connectToAgent),
    // the chatHistory hasn't changed — it still belongs to the previous
    // chatHistoryOriginSessionId (likely from restoreState). Don't overwrite
@@ -22391,6 +22577,13 @@ sessionState = {
     updateAttachButtonVisibility(session.promptCapabilities, session.currentModelImageSupport);
     updatePlaceholder();
     wvProbe('showSessionConnected END', 'sessionId=' + session.sessionId + ' agent=' + session.agentName);
+    // session/resume does not run the load overlay. If no load starts, send
+    // the restored queue once this connect turn has finished.
+    setTimeout(function() {
+      if (isLoadingSession || replayHoldActive) return;
+      settleRestoredQueueAfterLoad();
+      drainRestoredQueueAfterLoad();
+    }, 0);
   }
 
   function showSessionConnectedFromState(ss) {
@@ -22646,6 +22839,7 @@ function updateAttachButtonVisibility(promptCaps, modelImageSupport) {
                _pendingStaleInFlightWatchdogTimer = null;
                vscode.postMessage({ type: 'debugLog', message: '[WV-STALE-WATCHDOG] no turn activity within ' + (Date.now() - _watchStart) + 'ms after state.isPromptInFlight latch — clearing stale isProcessing' });
                setProcessing(false, 'stale-inflight-watchdog');
+               drainRestoredQueueAfterLoad();
              }, STALE_INFLIGHT_WATCHDOG_MS);
            }
          } else {
@@ -23486,6 +23680,11 @@ function updateAttachButtonVisibility(promptCaps, modelImageSupport) {
              isCompacting = false;
              isClearing = false;
              hideCompactionProgress();
+             if (messageQueueSessionId) delete messageQueueBySession[messageQueueSessionId];
+             messageQueue = [];
+             pendingQueueRestoreSessionId = null;
+             renderQueue();
+             persistMessageQueue();
              // Cancel any pending render retries — DOM is being wiped.
              for (var _crk in pendingRenderRetries) { delete pendingRenderRetries[_crk]; }
              dismissPsPanel(true);

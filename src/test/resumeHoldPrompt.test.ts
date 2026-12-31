@@ -158,7 +158,7 @@ suite('the hold window spans the whole load, not just isLoadingSession', () => {
     // the drain to a named function and calling it BEFORE the return is what
     // makes that path drain instead of leaving replayHoldActive latched.
     const end = extractFn('handleLoadSessionEnd');
-    const earlyReturn = end.indexOf('drainReplayHold();\n    return;');
+    const earlyReturn = end.indexOf('drainReplayHold();\n    drainRestoredQueueAfterLoad();\n    return;');
     assert.ok(earlyReturn > 0, 'the early return must drain the hold before returning');
   });
 });
@@ -216,9 +216,9 @@ suite('the hold cannot leak across sessions', () => {
     assert.ok(start.includes('pendingResumeSends = [];'), 'must clear the hold queue on a new load');
     // It must be cleared alongside the other per-session resets, not after the
     // DOM wipe, so a hold from session A cannot drain into session B.
-    const queueReset = start.indexOf('messageQueue = [];');
+    const queueReset = start.indexOf('bindMessageQueueToSession(');
     const holdReset = start.indexOf('pendingResumeSends = [];');
-    assert.ok(queueReset > 0 && holdReset > queueReset, 'clear the hold with the queue reset');
+    assert.ok(queueReset > 0 && holdReset > queueReset, 'bind this session queue before the hold reset');
     // The window is reopened AFTER the clear, so the new load is covered.
     const open = start.indexOf('replayHoldActive = true;');
     assert.ok(open > holdReset, 'the hold window must open after the queue is cleared');
