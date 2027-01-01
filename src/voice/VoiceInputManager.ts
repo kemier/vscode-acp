@@ -8,9 +8,8 @@ import { chooseRecorderBackend } from './chooseRecorderBackend';
 import { VoiceRecorder } from './VoiceRecorder';
 import { COMPANION_INSTALL_HINT, CompanionRecorder, companionAvailable } from './CompanionRecorder';
 import {
-  transcribeAudio,
   transcribeAudioWithConf,
-  transcribeWavBytes,
+  transcribeWavBytesDetailed,
   warmupStt,
   SttConfig,
   SttError,
@@ -23,6 +22,16 @@ import { buildPcmWav, shouldStartPartial } from './WavTail';
 import { analyzeSpectrum, describeSpectrum, pcmToFloat } from './Spectrum';
 import { SilenceEndpointer } from './silenceEndpointer';
 import { log, logError } from '../utils/Logger';
+import {
+  otelDictationCorrectorEnd,
+  otelDictationCorrectorStart,
+  otelDictationEnd,
+  otelDictationPropagation,
+  otelDictationReceiveEnd,
+  otelDictationStart,
+  otelDictationSttEnd,
+  otelDictationSttStart,
+} from '../utils/OtelTrace';
 
 /**
  * Voice input orchestrator for the per-agent chat composer.
@@ -164,6 +173,8 @@ export class VoiceInputManager {
   private stopGeneration = 0;
   /** Confirmed window transcripts joined for the live composer preview. */
   private liveText = '';
+  /** Open dictation trace for the current take; undefined when tracing is off. */
+  private dictationId: number | undefined;
 
   constructor(
     private readonly onEvent: (evt: VoiceEvent) => void,
@@ -209,9 +220,26 @@ export class VoiceInputManager {
     // name the fix instead of leaving the user with an ALSA error.
     const message = recorderStage ? `${base}${this.hintSuffix()}` : base;
     logError(`[voice] ${message}`);
+    this.finishDictation({ failed: true, reason: message });
     this.cleanup();
     this.setState('idle');
     this.onEvent({ type: 'error', message });
+  }
+
+  private beginDictation(retry = false): void {
+    this.dictationId = otelDictationStart({
+      sessionId: this.boundSessionId,
+      sampleRate: this.sampleRate,
+      retry,
+    });
+  }
+
+  private finishDictation(opts: { output?: string; failed?: boolean; reason?: string }): void {
+    if (this.dictationId === undefined) {
+      return;
+    }
+    otelDictationEnd(this.dictationId, opts);
+    this.dictationId = undefined;
   }
 
   private cleanup(): void {
@@ -223,6 +251,7 @@ export class VoiceInputManager {
     this.recorder?.cancel();
     this.recorder = null;
     this.boundSessionId = null;
+    this.finishDictation({ failed: true, reason: 'cancelled' });
     this.resetStream();
   }
 
@@ -315,6 +344,7 @@ export class VoiceInputManager {
     const wav = buildPcmWav(snapshot, this.sampleRate);
     this.partialInFlight = (async () => {
       const t0 = Date.now();
+      const dictationId = this.dictationId;
       try {
         // Sized against measured partial latency, not against the worst case
         // anyone imagined. Real speech through the gateway (small + MPS, 2026-12-06):
@@ -326,7 +356,25 @@ export class VoiceInputManager {
         // 20000 ms, which was set when a 2 s partial really did take 15.9 s on
         // cpu/large-v3; against today's numbers that let a wedged gateway stall
         // the composer for 20 s before surfacing anything.
-        const text = await transcribeWavBytes(wav, settings.stt, 6000);
+        if (dictationId !== undefined) {
+          otelDictationSttStart(dictationId, {
+            isFinal: false,
+            audioBytes: wav.length,
+            sampleRate: this.sampleRate,
+          });
+        }
+        const { text, engine } = await transcribeWavBytesDetailed(
+          wav,
+          settings.stt,
+          6000,
+          dictationId !== undefined ? otelDictationPropagation(dictationId) : undefined,
+        );
+        if (dictationId !== undefined) {
+          if (!engine) {
+            throw new SttError('Voice input: STT response did not report the engine model.');
+          }
+          otelDictationSttEnd(dictationId, { text, model: engine });
+        }
         if (epoch !== this.partialEpoch || this.state !== 'recording') {
           return;
         }
@@ -341,6 +389,9 @@ export class VoiceInputManager {
         this.onEvent({ type: 'partial', text: this.liveText });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
+        if (dictationId !== undefined) {
+          otelDictationSttEnd(dictationId, { failed: true, reason: message });
+        }
         log(`[voice] partial skipped: ${message.slice(0, 160)}`);
       } finally {
         this.partialInFlight = null;
@@ -517,6 +568,7 @@ export class VoiceInputManager {
       return;
     }
     this.starting = false;
+    this.beginDictation();
 
     log(`[voice] recording started → ${filePath} (session=${this.boundSessionId ?? 'none'})`);
 
@@ -566,6 +618,12 @@ export class VoiceInputManager {
     // Per-agent isolation: refuse to transcribe into a different session.
     const activeNow = this.getActiveSessionId() ?? null;
     if (activeNow !== this.boundSessionId) {
+      if (this.dictationId !== undefined) {
+        otelDictationReceiveEnd(this.dictationId, {
+          failed: true,
+          reason: 'session changed while recording',
+        });
+      }
       fs.promises.unlink(filePath).catch(() => undefined);
       this.fail(new Error('Voice input: session changed while recording — take discarded.'));
       return;
@@ -580,6 +638,14 @@ export class VoiceInputManager {
     try {
       const bytes = fs.readFileSync(filePath);
       const info = analyzeWavFile(filePath);
+      if (this.dictationId !== undefined) {
+        otelDictationReceiveEnd(this.dictationId, {
+          bytes: bytes.length,
+          durationSec: info.durationSec,
+          sampleRate: info.sampleRate,
+          channels: info.channels,
+        });
+      }
       takeSummary = describeWav(info);
       // The spectrum is what distinguishes "quiet but fine" from "the device
       // delivered a different sample rate than the header claims" (Bluetooth
@@ -600,6 +666,9 @@ export class VoiceInputManager {
       // Analysis is diagnostic only — never block a take because of it.
       log(`[voice] could not analyse take: ${String(err)}`);
     }
+    if (this.dictationId !== undefined) {
+      otelDictationReceiveEnd(this.dictationId, {});
+    }
 
     // The live text is a display hypothesis only. The transcript is always one
     // full decode of the finished file: slice-append concatenation lost
@@ -610,13 +679,44 @@ export class VoiceInputManager {
     const sttStart = Date.now();
     const gen = this.stopGeneration;
     try {
-      const { text: rawText, minConf } = await transcribeAudioWithConf(filePath, settings.stt);
+      const dictationId = this.dictationId;
+      if (dictationId !== undefined) {
+        let audioBytes = 0;
+        try {
+          audioBytes = fs.statSync(filePath).size;
+        } catch {
+          audioBytes = 0;
+        }
+        otelDictationSttStart(dictationId, {
+          isFinal: true,
+          audioBytes,
+          sampleRate: this.sampleRate,
+        });
+      }
+      const { text: rawText, minConf, engine } = await transcribeAudioWithConf(
+        filePath,
+        settings.stt,
+        dictationId !== undefined ? otelDictationPropagation(dictationId) : undefined,
+      );
+      if (dictationId !== undefined) {
+        if (!engine) {
+          throw new SttError('Voice input: STT response did not report the engine model.');
+        }
+        otelDictationSttEnd(dictationId, {
+          text: rawText,
+          minConf,
+          model: engine,
+        });
+      }
       log(`[voice] STT round-trip ${Date.now() - sttStart}ms`);
       // A click-through (new take started while this final decode ran) makes
       // this transcript stale: its text was already visible as live partials
       // and inserting it now would clobber the new take's composer.
       if (gen !== this.stopGeneration) {
         log('[voice] dropping stale final transcript — a new take started');
+        if (dictationId !== undefined) {
+          otelDictationEnd(dictationId, { failed: true, reason: 'superseded' });
+        }
         return;
       }
       // A transcript that is wrong but non-empty can only be diagnosed from the
@@ -626,6 +726,14 @@ export class VoiceInputManager {
       }
       await this.deliverTranscript(rawText, settings, gen, minConf);
     } catch (err) {
+      if (gen !== this.stopGeneration) {
+        log('[voice] dropping stale STT failure — a new take started');
+        return;
+      }
+      if (this.dictationId !== undefined) {
+        const message = err instanceof Error ? err.message : String(err);
+        otelDictationSttEnd(this.dictationId, { failed: true, reason: message });
+      }
       // The audio passed the level check, so an empty transcript here points at
       // the model/language rather than the microphone — say so, with numbers.
       if (err instanceof SttError && /timed out/i.test(err.message)) {
@@ -668,6 +776,7 @@ export class VoiceInputManager {
   ): Promise<void> {
     // Whisper often inserts `\n` / blank lines at pause boundaries; collapse
     // those before dictionary/corrector so the composer stays one flow.
+    const dictationId = this.dictationId;
     const normalized = normalizeTranscriptWhitespace(rawText);
     let text = applyCorrections(normalized, settings.corrections);
     const dictChanged = text !== normalized;
@@ -697,7 +806,27 @@ export class VoiceInputManager {
         const memory = await this.getStore(settings.memoryFile).loadMemory();
         const memMs = Date.now() - t0;
         const t1 = Date.now();
-        const res = await correctTranscript(text, memory, settings.corrector);
+        if (dictationId !== undefined) {
+          otelDictationCorrectorStart(dictationId, {
+            model: settings.corrector.model,
+            input: text,
+            parameters: { temperature: 0, stream: false },
+          });
+        }
+        const res = await correctTranscript(
+          text,
+          memory,
+          settings.corrector,
+          dictationId !== undefined ? otelDictationPropagation(dictationId) : undefined,
+        );
+        if (dictationId !== undefined) {
+          otelDictationCorrectorEnd(dictationId, {
+            output: res.text,
+            acted: res.acted,
+            failed: res.failed,
+            usage: res.usage,
+          });
+        }
         const corrMs = Date.now() - t1;
         log(
           `[voice] corrector: memory ${memMs}ms + llm ${corrMs}ms = ${memMs + corrMs}ms ` +
@@ -714,6 +843,9 @@ export class VoiceInputManager {
     log(`[voice] transcript (${text.length} chars): ${text.slice(0, 120)}`);
     if (gen !== undefined && gen !== this.stopGeneration) {
       log('[voice] dropping transcript — send happened while correcting');
+      if (dictationId !== undefined) {
+        otelDictationEnd(dictationId, { failed: true, reason: 'send during voice pipeline' });
+      }
       this.setState('idle');
       return;
     }
@@ -723,6 +855,12 @@ export class VoiceInputManager {
       sessionId: this.boundSessionId,
       ts: Date.now(),
     };
+    if (dictationId !== undefined) {
+      otelDictationEnd(dictationId, { output: text });
+      if (this.dictationId === dictationId) {
+        this.dictationId = undefined;
+      }
+    }
     this.setState('idle');
     this.onEvent({
       type: 'transcript',
@@ -772,14 +910,43 @@ export class VoiceInputManager {
 
     const settings = readSettings();
     this.boundSessionId = this.getActiveSessionId() ?? null;
+    this.beginDictation(true);
     this.setState('transcribing');
     log(`[voice] retrying kept take ${newest}`);
     const t0 = Date.now();
     try {
-      const rawText = await transcribeAudio(newest, settings.stt);
+      const dictationId = this.dictationId;
+      if (dictationId !== undefined) {
+        let audioBytes = 0;
+        try {
+          audioBytes = fs.statSync(newest).size;
+        } catch {
+          audioBytes = 0;
+        }
+        otelDictationSttStart(dictationId, {
+          isFinal: true,
+          audioBytes,
+          sampleRate: this.sampleRate,
+        });
+      }
+      const { text: rawText, engine } = await transcribeAudioWithConf(
+        newest,
+        settings.stt,
+        dictationId !== undefined ? otelDictationPropagation(dictationId) : undefined,
+      );
+      if (dictationId !== undefined) {
+        if (!engine) {
+          throw new SttError('Voice input: STT response did not report the engine model.');
+        }
+        otelDictationSttEnd(dictationId, { text: rawText, model: engine });
+      }
       log(`[voice] retry STT round-trip ${Date.now() - t0}ms`);
       await this.deliverTranscript(rawText, settings);
     } catch (err) {
+      if (this.dictationId !== undefined) {
+        const message = err instanceof Error ? err.message : String(err);
+        otelDictationSttEnd(this.dictationId, { failed: true, reason: message });
+      }
       this.fail(err);
     } finally {
       this.boundSessionId = null;
@@ -799,6 +966,7 @@ export class VoiceInputManager {
       return;
     }
     this.stopGeneration++;
+    this.finishDictation({ failed: true, reason: 'send during voice pipeline' });
     this.cleanup();
     this.setState('idle');
     log('[voice] send during voice pipeline — in-flight take cancelled, transcript dropped');
@@ -896,6 +1064,7 @@ export class VoiceInputManager {
       return;
     }
     log('[voice] cancelled');
+    this.finishDictation({ failed: true, reason: 'cancelled' });
     this.cleanup();
     this.setState('idle');
   }

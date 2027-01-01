@@ -57,6 +57,11 @@ export interface ConnectionInfo {
     id?: number | string;
     respond: (result: unknown) => void;
   }) => boolean;
+  /**
+   * Cursor/Grok `_x.ai/*` notifications. Observed for tracing; the frame is
+   * still forwarded to the SDK.
+   */
+  onXaiNotification?: (method: string, params: any) => void;
 }
 
 /**
@@ -275,6 +280,8 @@ export class ConnectionManager {
             // claude-code-acp) sends `_acp/subagent/findings`.
             info.onSubagentFindings(params);
             return; // consume
+          } else if (params && method.startsWith('_x.ai/') && info?.onXaiNotification) {
+            info.onXaiNotification(method, params);
           } else if (params && method.startsWith('cursor/') && info?.onCursorMethod) {
             const handled = info.onCursorMethod({
               method,

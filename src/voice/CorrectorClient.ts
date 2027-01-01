@@ -31,6 +31,9 @@ export interface CorrectionResult {
   text: string;
   /** true when the corrector changed anything (for logging/feedback). */
   acted: boolean;
+  /** true when the corrector call itself failed and the raw transcript was kept. */
+  failed?: boolean;
+  usage?: { input?: number; output?: number };
 }
 
 const SYSTEM_PROMPT = `You are a restrained corrector for speech-recognition transcripts of English/中文 mixed dictation to a coding assistant.
@@ -54,6 +57,7 @@ export async function correctTranscript(
   transcript: string,
   memory: string,
   cfg: CorrectorConfig,
+  extraHeaders?: Record<string, string>,
 ): Promise<CorrectionResult> {
   const input = transcript;
   try {
@@ -67,6 +71,7 @@ export async function correctTranscript(
           'Content-Type': 'application/json',
           ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
           ...clientAttributionHeaders(),
+          ...(extraHeaders ?? {}),
         },
         body: JSON.stringify({
           model: cfg.model,
@@ -90,10 +95,15 @@ export async function correctTranscript(
     }
     if (!res.ok) {
       log(`[voice] corrector HTTP ${res.status} — keeping raw transcript`);
-      return { text: input, acted: false };
+      return { text: input, acted: false, failed: true };
     }
     const data = (await res.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
+      usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
+    };
+    const usage = {
+      input: typeof data.usage?.prompt_tokens === 'number' ? data.usage.prompt_tokens : undefined,
+      output: typeof data.usage?.completion_tokens === 'number' ? data.usage.completion_tokens : undefined,
     };
     // Strip <think>…</think> defensively in case the server ignored think:false.
     const out = (data.choices?.[0]?.message?.content ?? '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
@@ -101,18 +111,18 @@ export async function correctTranscript(
     // qwen2.5:7b) means "no change", not a transcript.
     if (!out || /^abstain[.。!！]?$/i.test(out)) {
       log('[voice] corrector returned empty/ABSTAIN — keeping raw transcript');
-      return { text: input, acted: false };
+      return { text: input, acted: false, usage };
     }
     // Over-edit guard: a correction that changes length by more than half
     // (or 20 chars) is almost certainly the over-correction failure mode the
     // paper warns about — abstain instead.
     if (Math.abs(out.length - input.length) > Math.max(20, input.length * 0.5)) {
       log(`[voice] corrector over-edit guard tripped (${input.length} → ${out.length}) — abstaining`);
-      return { text: input, acted: false };
+      return { text: input, acted: false, usage };
     }
-    return { text: out, acted: out !== input };
+    return { text: out, acted: out !== input, usage };
   } catch (err) {
     log(`[voice] corrector failed (${err instanceof Error ? err.message : String(err)}) — keeping raw transcript`);
-    return { text: input, acted: false };
+    return { text: input, acted: false, failed: true };
   }
 }

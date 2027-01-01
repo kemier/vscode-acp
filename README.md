@@ -24,7 +24,7 @@ A [Visual Studio Code extension](https://marketplace.visualstudio.com/items?item
 - **Fork Session**: Fork the current conversation in-place or onto another agent
 - **Shared Memory**: Optional TencentDB Agent Memory (Model B) for cross-agent recall and capture (`acp.memory.*`)
 - **Protocol Traffic Logging**: Inspect all ACP JSON-RPC messages with request/response/notification labels
-- **Voice Dictation**: Click the mic in the composer to dictate a prompt. Transcription runs against any OpenAI-style STT endpoint (`acp.voice.stt.endpoint`) — Whisper, a local whisper.cpp server, etc. Silence auto-stop and a Bluetooth "audio flowing" probe included; on Windows the built-in MCI recorder works with nothing to install.
+- **Voice Dictation**: Click the mic in the composer to dictate a prompt. Transcription runs against any OpenAI-style STT endpoint (`acp.voice.stt.endpoint`) — Whisper, a local whisper.cpp server, etc. Silence auto-stop and a Bluetooth "audio flowing" probe included; on Windows the built-in MCI recorder works with nothing to install. When tracing is on, a dictated prompt keeps the take and the following chat turn on one Langfuse trace: `receive-audio`, `transcribe-audio`, optional `correct-transcript`, then the model and later spans.
 - **Screen Recording → Video Vision**: Click 🖥 in the composer to record a display or window (extended screens included) as MP4. On send, the take is analyzed by a video-capable endpoint (StepFun-style `video_url`, `acp.vision.endpoint`) and the summary is injected into the prompt; with no endpoint configured, frames are extracted and attached as images for image-capable agents (near-duplicate frames are dropped first, so a mostly static take does not spend the frame budget on identical screens). See [docs/vision-models.md](docs/vision-models.md) for the provider matrix.
 - **Remote SSH / WSL / Containers**: Voice and screen capture run on the **client** machine via the `acp-local-capture` companion extension (`extensionKind: ["ui"]`), so both work when the extension host is a headless remote server. See [docs/voice-remote-ssh.md](docs/voice-remote-ssh.md) and [docs/vision-remote-ssh.md](docs/vision-remote-ssh.md).
 - **Agent Registry**: Browse and discover available ACP agents
@@ -112,7 +112,7 @@ Core settings (voice / vision subsections below; the Settings UI lists every key
 | `acp.logTraffic` | `true` | Log all ACP protocol traffic to the ACP Traffic output channel. |
 | `acp.logTrafficMaxEntries` | `1000` | Maximum entries kept in the ACP Traffic output channel before it is cleared. |
 | `acp.debug` | `false` | Master debug switch (verbose fork / resume / queue diagnostics). |
-| `acp.otel.endpoint` | `""` | OTLP/HTTP traces endpoint (e.g. `http://localhost:4318/v1/traces`) for one span per session, turn and tool call. Empty disables tracing unless `OTEL_TRACES_ENDPOINT` is set. |
+| `acp.otel.endpoint` | `""` | OTLP/HTTP traces endpoint (e.g. `http://localhost:4318/v1/traces`) for session, turn, tool, and dictation spans. Empty disables tracing unless `OTEL_TRACES_ENDPOINT` is set. Composer dictation nests each take under the chat turn that send continues, and sends W3C `traceparent` on STT so asr-gateway can join it. |
 
 ### Shared memory (`acp.memory.*`)
 

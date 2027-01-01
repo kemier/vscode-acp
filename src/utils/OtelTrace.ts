@@ -7,7 +7,14 @@
  *
  * Span shapes:
  *   acp.session                 one per ACP session (ends when the session closes)
- *   invoke_agent                one per session/prompt round-trip — its own trace root
+ *   invoke_agent                one per session/prompt round-trip — its own trace root.
+ *                               A composer dictation that belongs to the next send
+ *                               opens this root early, so voice, ASR, and the chat
+ *                               turn share one trace.
+ *     ├─ dictate-prompt         one composer dictation take
+ *     │   ├─ receive-audio      microphone capture for the take
+ *     │   ├─ transcribe-audio   live partials and the final decode (asr-gateway joins)
+ *     │   └─ correct-transcript optional LLM corrector generation
  *     └─ execute_tool <title>   one per ACP tool call, from `tool_call` until the
  *                               `tool_call_update` that reports a terminal status
  *
@@ -62,6 +69,11 @@ let tracer: Tracer | undefined;
 const CLIENT_ID = randomUUID().slice(0, 8);
 
 let otelUserId = 'zaedinzeng';
+
+/** Langfuse user stamped on vscode-acp spans and forwarded as `x-user-id`. */
+export function currentOtelUserId(): string {
+  return otelUserId;
+}
 
 /** Client attribution attrs stamped on every span this module emits. */
 /**
@@ -274,6 +286,7 @@ function ensureInit(): boolean {
 /** Test seam: export spans to `exporter` without reading settings. */
 export function initOtelForTesting(exporter: SpanExporter): void {
   registry.clear();
+  resetDictation();
   install(exporter);
 }
 
@@ -283,6 +296,16 @@ interface SessionTrace {
   agentName?: string;
   /** Model of the open turn (otelTurnStart), for the per-iteration chat spans. */
   model?: string;
+  /** True when the open chat span already carries a concrete model name. */
+  chatNamed?: boolean;
+  /** Sampling / picker parameters stamped onto chat generations. */
+  modelParameters?: Record<string, string | number | boolean>;
+  /**
+   * Turn-total ACP usage. Cursor/Grok reports one aggregate for the whole
+   * prompt, so it is stamped onto the last chat generation only.
+   */
+  turnUsage?: LangfuseUsageDetails;
+  turnUsageRaw?: AcpTurnUsage;
   /** Open generation span of the current iteration (model "thinking" step). */
   chat?: Span;
   /** Iteration counter within the open turn (1-based). */
@@ -295,12 +318,18 @@ interface SessionTrace {
   chatText?: string;
   /** Accumulated streamed text of the whole turn (root Output panel). */
   turnText?: string;
+  /** User prompt that opened this turn, for generation Input panels. */
+  promptText?: string;
+  /** Role-labeled messages accumulated across this turn's generations. */
+  chatMessages: Array<{ role: string; content: string }>;
 }
 const registry = new Map<string, SessionTrace>();
 
 /** Langfuse Users page grouping key; overridable via `acp.otel.userId`. */
 
-function startChild(parent: Span, name: string, attrs: Record<string, string>): Span {
+type SpanAttr = string | number | boolean | string[];
+
+function startChild(parent: Span, name: string, attrs: Record<string, SpanAttr>): Span {
   const ctx = trace.setSpan(ROOT_CONTEXT, parent);
   return tracer!.startSpan(name, { kind: SpanKind.INTERNAL, attributes: attrs }, ctx);
 }
@@ -321,18 +350,207 @@ function openChat(s: SessionTrace, sessionId: string): void {
   s.chatCount += 1;
   s.chatFirstChunkAt = undefined;
   s.chatText = undefined;
-  s.chat = startChild(s.turn, `chat ${s.model ?? 'model'}`, {
+  s.chatNamed = Boolean(s.model);
+  s.chat = startChild(s.turn, 'chat', {
     'gen_ai.operation.name': 'chat',
     'langfuse.observation.type': 'generation',
-    ...(s.model ? { 'gen_ai.request.model': s.model } : {}),
+    ...(s.model
+      ? {
+          'gen_ai.request.model': s.model,
+          'langfuse.observation.model.name': s.model,
+        }
+      : {}),
+    ...modelParameterAttrs(s.modelParameters),
     'acp.iteration': String(s.chatCount),
     'langfuse.session.id': sessionId,
-    // The extension never sees the request payload, so there is no true input
-    // for this iteration; an empty array reads as "none recorded" instead of
-    // the viewer's "undefined".
-    'langfuse.observation.input': '[]',
+    'gen_ai.conversation.id': sessionId,
+    // ACP clients do not see the true model payload. Stamp the turn's
+    // role-labeled messages so the generation Input panel is readable.
+    'langfuse.observation.input': JSON.stringify(s.chatMessages),
     ...clientAttrs(),
   });
+}
+
+function modelParameterAttrs(
+  parameters: Record<string, string | number | boolean> | undefined,
+): Record<string, SpanAttr> {
+  if (!parameters || Object.keys(parameters).length === 0) {
+    return {};
+  }
+  const attrs: Record<string, SpanAttr> = {
+    'langfuse.observation.model.parameters': JSON.stringify(parameters),
+  };
+  if (parameters.temperature !== undefined) {
+    attrs['gen_ai.request.temperature'] = parameters.temperature;
+  }
+  if (parameters.max_tokens !== undefined) {
+    attrs['gen_ai.request.max_tokens'] = parameters.max_tokens;
+  }
+  if (parameters.top_p !== undefined) {
+    attrs['gen_ai.request.top_p'] = parameters.top_p;
+  }
+  if (parameters.stream !== undefined) {
+    attrs['gen_ai.request.stream'] = parameters.stream;
+  }
+  if (typeof parameters.reasoning_effort === 'string' && parameters.reasoning_effort) {
+    attrs['gen_ai.request.reasoning.level'] = parameters.reasoning_effort;
+  }
+  if (parameters.fast !== undefined) {
+    attrs['acp.fast'] = parameters.fast;
+  }
+  return attrs;
+}
+
+/** Inclusive ACP PromptUsage counts from Cursor/Grok. */
+export interface AcpTurnUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cachedReadTokens: number;
+  cacheCreationTokens: number;
+  reasoningTokens: number;
+  modelCalls?: number;
+  modelId?: string;
+}
+
+/** Exclusive Langfuse usage buckets. */
+export interface LangfuseUsageDetails {
+  input: number;
+  output: number;
+  total: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  reasoning_tokens?: number;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function readTokenCount(source: Record<string, unknown>, keys: string[]): number | undefined {
+  for (const key of keys) {
+    if (!(key in source) || source[key] === undefined || source[key] === null) {
+      continue;
+    }
+    const value = source[key];
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || !Number.isInteger(value)) {
+      throw new Error(`ACP usage field ${key} is not a non-negative integer`);
+    }
+    return value;
+  }
+  return undefined;
+}
+
+function modelIdFromUsage(source: Record<string, unknown>): string | undefined {
+  if (typeof source.modelId === 'string' && source.modelId.trim()) {
+    return source.modelId.trim();
+  }
+  const modelUsage = asRecord(source.modelUsage);
+  if (!modelUsage) {
+    return undefined;
+  }
+  const ids = Object.keys(modelUsage).filter((id) => id);
+  const concrete = ids.filter((id) => id !== 'default');
+  if (concrete.length === 1) {
+    return concrete[0];
+  }
+  if (concrete.length === 0 && ids.length === 1) {
+    return ids[0];
+  }
+  return undefined;
+}
+
+/**
+ * Read Cursor/Grok turn usage from prompt `_meta` or `_x.ai` `turn_completed`.
+ * ACP `_meta.usage.inputTokens` is the full prompt sum, including cache hits.
+ */
+export function acpTurnUsageFromPayload(payload: unknown): AcpTurnUsage | undefined {
+  const root = asRecord(payload);
+  if (!root) {
+    return undefined;
+  }
+  const nested = asRecord(root.usage);
+  const nestedHasTokens =
+    !!nested &&
+    (nested.inputTokens !== undefined ||
+      nested.outputTokens !== undefined ||
+      nested.input_tokens !== undefined ||
+      nested.output_tokens !== undefined);
+  const source = nestedHasTokens && nested ? nested : root;
+  const inputTokens = readTokenCount(source, ['inputTokens', 'input_tokens']);
+  const outputTokens = readTokenCount(source, ['outputTokens', 'output_tokens']);
+  if (inputTokens === undefined && outputTokens === undefined) {
+    return undefined;
+  }
+  if (inputTokens === undefined || outputTokens === undefined) {
+    throw new Error('ACP usage is missing inputTokens or outputTokens');
+  }
+  const cachedReadTokens =
+    readTokenCount(source, ['cachedReadTokens', 'cacheReadTokens', 'cache_read_input_tokens']) ?? 0;
+  const cacheCreationTokens =
+    readTokenCount(source, ['cacheCreationTokens', 'cacheWriteTokens', 'cache_creation_input_tokens']) ?? 0;
+  const reasoningTokens = readTokenCount(source, ['reasoningTokens', 'reasoning_tokens']) ?? 0;
+  const modelCalls = readTokenCount(source, ['modelCalls', 'model_calls']);
+  const modelId = modelIdFromUsage(root) ?? modelIdFromUsage(source);
+  return {
+    inputTokens,
+    outputTokens,
+    cachedReadTokens,
+    cacheCreationTokens,
+    reasoningTokens,
+    ...(modelCalls !== undefined ? { modelCalls } : {}),
+    ...(modelId ? { modelId } : {}),
+  };
+}
+
+/**
+ * Convert inclusive ACP counts into Langfuse exclusive buckets.
+ * `inputTokens` includes cache reads/writes; `outputTokens` includes reasoning.
+ */
+export function exclusiveUsageFromAcp(usage: AcpTurnUsage): LangfuseUsageDetails {
+  const input = usage.inputTokens - usage.cachedReadTokens - usage.cacheCreationTokens;
+  const output = usage.outputTokens - usage.reasoningTokens;
+  if (input < 0) {
+    throw new Error('ACP cached tokens exceed inputTokens');
+  }
+  if (output < 0) {
+    throw new Error('ACP reasoning tokens exceed outputTokens');
+  }
+  const details: LangfuseUsageDetails = {
+    input,
+    output,
+    total: input + output + usage.cachedReadTokens + usage.cacheCreationTokens + usage.reasoningTokens,
+  };
+  if (usage.cachedReadTokens > 0) {
+    details.cache_read_input_tokens = usage.cachedReadTokens;
+  }
+  if (usage.cacheCreationTokens > 0) {
+    details.cache_creation_input_tokens = usage.cacheCreationTokens;
+  }
+  if (usage.reasoningTokens > 0) {
+    details.reasoning_tokens = usage.reasoningTokens;
+  }
+  return details;
+}
+
+function stampChatUsage(chat: Span, usage: AcpTurnUsage, details: LangfuseUsageDetails): void {
+  chat.setAttribute('langfuse.observation.usage_details', JSON.stringify(details));
+  chat.setAttribute('gen_ai.usage.input_tokens', usage.inputTokens);
+  chat.setAttribute('gen_ai.usage.output_tokens', usage.outputTokens);
+  if (usage.cachedReadTokens > 0) {
+    chat.setAttribute('gen_ai.usage.cache_read.input_tokens', usage.cachedReadTokens);
+  }
+  if (usage.cacheCreationTokens > 0) {
+    chat.setAttribute('gen_ai.usage.cache_creation.input_tokens', usage.cacheCreationTokens);
+  }
+  if (usage.reasoningTokens > 0) {
+    chat.setAttribute('gen_ai.usage.reasoning.output_tokens', usage.reasoningTokens);
+  }
+  if (usage.modelCalls !== undefined) {
+    chat.setAttribute('acp.model_calls', usage.modelCalls);
+    chat.setAttribute('langfuse.observation.metadata.acp_model_calls', String(usage.modelCalls));
+  }
 }
 
 function closeChat(s: SessionTrace): void {
@@ -351,10 +569,12 @@ function closeChat(s: SessionTrace): void {
     if (s.chatText) {
       s.chat.setAttribute('langfuse.observation.output', capText(s.chatText, CHAT_OUTPUT_CAP));
       s.turnText = `${s.turnText ?? ''}${s.chatText}`;
+      s.chatMessages.push({ role: 'assistant', content: capText(s.chatText, CHAT_OUTPUT_CAP) });
       s.chatText = undefined;
     }
     s.chat.end();
     s.chat = undefined;
+    s.chatNamed = false;
   }
 }
 
@@ -362,9 +582,9 @@ function closeChat(s: SessionTrace): void {
 /**
  * Backfill the turn's model once it becomes known: the model list arrives
  * asynchronously (SessionManager sets `session.models` after the adapter
- * responds), often after turn start. Future chat spans get it, and the OPEN
- * chat span's gen_ai.request.model is stamped so its Langfuse row shows the
- * Provided Model Name instead of "—".
+ * responds), often after turn start. Future chat spans get it. An open chat
+ * that started unnamed is stamped too. An open chat that already has a model
+ * keeps that name, because a picker change applies from the next step.
  */
 export function otelSetTurnModel(sessionId: string, modelId: string | null | undefined): void {
   const s = registry.get(sessionId);
@@ -373,7 +593,77 @@ export function otelSetTurnModel(sessionId: string, modelId: string | null | und
     return;
   }
   s.model = id;
-  s.chat?.setAttribute('gen_ai.request.model', id);
+  // Backfill only an unnamed open chat. A chat that already started keeps the
+  // model it began with; the picker change applies from the next step.
+  if (s.chat && !s.chatNamed) {
+    s.chat.setAttribute('gen_ai.request.model', id);
+    s.chat.setAttribute('langfuse.observation.model.name', id);
+    s.chatNamed = true;
+  }
+  s.turn?.setAttribute('acp.model', id);
+}
+
+/**
+ * Drop the model used by later chat spans. The open chat keeps the model it
+ * started with. Used when Auto has not yet reported its model id, so a
+ * previous concrete name must not ride along into the next step.
+ */
+export function otelReleaseTurnModel(sessionId: string): void {
+  const s = registry.get(sessionId);
+  if (!s) {
+    return;
+  }
+  s.model = undefined;
+}
+
+/** Stamp picker / sampling parameters onto the open chat generation. */
+export function otelSetTurnModelParameters(
+  sessionId: string,
+  parameters: Record<string, string | number | boolean> | null | undefined,
+): void {
+  const s = registry.get(sessionId);
+  if (!s) {
+    return;
+  }
+  const cleaned: Record<string, string | number | boolean> = {};
+  if (parameters) {
+    for (const [key, value] of Object.entries(parameters)) {
+      if (value === undefined || value === null || value === '') {
+        continue;
+      }
+      cleaned[key] = value;
+    }
+  }
+  s.modelParameters = Object.keys(cleaned).length > 0 ? cleaned : undefined;
+  if (!s.chat || !s.modelParameters) {
+    return;
+  }
+  for (const [key, value] of Object.entries(modelParameterAttrs(s.modelParameters))) {
+    s.chat.setAttribute(key, value);
+  }
+}
+
+/**
+ * Record Cursor/Grok turn-total usage. The last chat generation receives it
+ * at turn end so a multi-iteration tool loop is billed once.
+ */
+export function otelSetTurnUsage(sessionId: string, payload: unknown): void {
+  const s = registry.get(sessionId);
+  if (!s) {
+    return;
+  }
+  const usage = acpTurnUsageFromPayload(payload);
+  if (!usage) {
+    return;
+  }
+  if (usage.inputTokens === 0 && usage.outputTokens === 0) {
+    return;
+  }
+  s.turnUsageRaw = usage;
+  s.turnUsage = exclusiveUsageFromAcp(usage);
+  if (usage.modelId) {
+    otelSetTurnModel(sessionId, usage.modelId);
+  }
 }
 
 /**
@@ -409,7 +699,7 @@ export function otelSessionStart(sessionId: string, agentName: string, _cwd: str
   // The registry entry is the cross-reload correlation key holder.
   otelUserId =
     vscode.workspace.getConfiguration('acp').get<string>('otel.userId')?.trim() || 'zaedinzeng';
-  registry.set(sessionId, { tools: new Map(), agentName, chatCount: 0 });
+  registry.set(sessionId, { tools: new Map(), agentName, chatCount: 0, chatMessages: [] });
 }
 
 /**
@@ -468,10 +758,17 @@ export function otelTurnPropagation(sessionId: string): Record<string, string> {
     return {};
   }
   const flags = (sc.traceFlags & 1) === 1 ? '01' : '00';
-  return {
+  const headers: Record<string, string> = {
     traceparent: `00-${sc.traceId}-${sc.spanId}-${flags}`,
     'x-session-id': sessionId,
+    'x-user-id': otelUserId,
+    baggage: `session.id=${sessionId}`,
   };
+  const tracestate = sc.traceState?.serialize()?.trim();
+  if (tracestate) {
+    headers.tracestate = tracestate;
+  }
+  return headers;
 }
 
 /**
@@ -487,23 +784,32 @@ export function otelTurnMeta(sessionId: string): Record<string, string> {
   if (propagation.traceparent) {
     meta.traceparent = propagation.traceparent;
     meta.sessionId = sessionId;
+    meta.userId = otelUserId;
+    if (propagation.tracestate) {
+      meta.tracestate = propagation.tracestate;
+    }
+    if (propagation.baggage) {
+      meta.baggage = propagation.baggage;
+    }
   }
   return meta;
 }
 
-export function otelTurnStart(sessionId: string, text: string, modelId?: string): void {
-  const s = registry.get(sessionId);
-  if (!s || !ensureInit()) {
-    return;
-  }
-  // Flat-table Trace Name: v4 derives nothing for an AGENT-type root on its
-  // own, so without this the Traces table shows "—" for every turn trace.
-  // Stable operation identity (OTel GenAI semconv: invoke_agent {agent.name};
-  // Langfuse: keep dynamic values out of names) — the prompt goes in the
-  // Input panel, not in the name.
-  const stableName = `invoke_agent ${s.agentName ?? 'agent'}`;
+function turnRootName(s: SessionTrace): string {
+  return `invoke_agent ${s.agentName ?? 'agent'}`;
+}
+
+function turnRootAttrs(
+  sessionId: string,
+  s: SessionTrace,
+  text: string,
+  modelId?: string,
+): Record<string, string | string[]> {
+  const stableName = turnRootName(s);
   const attrs: Record<string, string | string[]> = {
     'gen_ai.operation.name': 'invoke_agent',
+    'gen_ai.agent.name': s.agentName ?? 'agent',
+    'gen_ai.conversation.id': sessionId,
     'acp.prompt_preview': text.slice(0, 120),
     'acp.session_id': sessionId,
     // Langfuse Sessions page groups traces by this key (same key agent-core
@@ -519,29 +825,17 @@ export function otelTurnStart(sessionId: string, text: string, modelId?: string)
   if (modelId) {
     attrs['acp.model'] = modelId;
   }
-  // One trace per TURN with an immediately-ended header root: the header
-  // carries the name + prompt input and ENDS at turn start, so the trace has
-  // its root (and name) from the first child onward. This is deliberate —
-  // making the root live for the whole turn meant a sendPrompt promise that
-  // never settles (stalled agent stream) skipped the finally block, leaving
-  // the root unended and therefore never exported, while its tool children
-  // dangled under a parent absent from the trace. An ended parent is valid
-  // OTel: children nest under it regardless. Turn duration shows as the
-  // trace span (header start → last child end).
-  s.turn = tracer!.startSpan(stableName, {
-    kind: SpanKind.INTERNAL,
-    attributes: {
-      ...attrs,
-      // Langfuse trace Input panel: the prompt that opened this turn.
-      'langfuse.observation.input': capText(text.slice(0, 2000), PHASE_CONTENT_CAP),
-    },
-  });
-  // The root lives for the WHOLE turn now: gen_ai.invoke_agent.duration is
-  // meant to measure the whole invocation (OTel GenAI semconv), and the graph
-  // reads "last call -> end" only when the root outlives its children. The old
-  // header-root ended here because a sendPrompt promise that never settles
-  // skips its finally and would leave the root unended -> never exported; the
-  // watchdog below is the guarantee that replaces that workaround.
+  return attrs;
+}
+
+function armTurnWatchdog(sessionId: string): void {
+  const s = registry.get(sessionId);
+  if (!s) {
+    return;
+  }
+  if (s.turnWatchdog) {
+    clearTimeout(s.turnWatchdog);
+  }
   s.turnWatchdog = setTimeout(() => {
     const cur = registry.get(sessionId);
     if (cur?.turn) {
@@ -554,6 +848,53 @@ export function otelTurnStart(sessionId: string, text: string, modelId?: string)
       cur.turnWatchdog = undefined;
     }
   }, TURN_ROOT_WATCHDOG_MS);
+}
+
+export function otelTurnStart(
+  sessionId: string,
+  text: string,
+  modelId?: string,
+  modelParameters?: Record<string, string | number | boolean>,
+): void {
+  const s = registry.get(sessionId);
+  if (!s || !ensureInit()) {
+    return;
+  }
+  // Flat-table Trace Name: v4 derives nothing for an AGENT-type root on its
+  // own, so without this the Traces table shows "—" for every turn trace.
+  // Stable operation identity (OTel GenAI semconv: invoke_agent {agent.name};
+  // Langfuse: keep dynamic values out of names) — the prompt goes in the
+  // Input panel, not in the name.
+  const stableName = turnRootName(s);
+  const attrs = turnRootAttrs(sessionId, s, text, modelId);
+  const pending = pendingVoice.get(sessionId);
+  // A dictation that already opened this turn's root keeps that span, so the
+  // voice hops and the later chat stay on one trace. The root input becomes
+  // the prompt that was actually sent.
+  if (pending && !s.turn) {
+    if (pending.watchdog) {
+      clearTimeout(pending.watchdog);
+      pending.watchdog = undefined;
+    }
+    pendingVoice.delete(sessionId);
+    s.turn = pending.root;
+    s.turn.setAttributes({
+      ...attrs,
+      'langfuse.observation.input': capText(text.slice(0, 2000), PHASE_CONTENT_CAP),
+    });
+  } else {
+    // One trace per TURN. The root lives for the whole turn: gen_ai.invoke_agent.duration
+    // measures the invocation, and the watchdog ends a root whose sendPrompt never settles.
+    s.turn = tracer!.startSpan(stableName, {
+      kind: SpanKind.INTERNAL,
+      attributes: {
+        ...attrs,
+        // Langfuse trace Input panel: the prompt that opened this turn.
+        'langfuse.observation.input': capText(text.slice(0, 2000), PHASE_CONTENT_CAP),
+      },
+    });
+  }
+  armTurnWatchdog(sessionId);
   // A new turn supersedes leftover tool entries from an abandoned turn.
   for (const orphan of s.tools.values()) {
     orphan.end();
@@ -561,10 +902,15 @@ export function otelTurnStart(sessionId: string, text: string, modelId?: string)
   s.tools.clear();
   // First iteration of this turn opens now; later ones open after each
   // terminal tool_call_update (see otelSessionUpdate).
-  s.model = modelId;
+  s.model = modelId?.trim() || undefined;
+  s.modelParameters = modelParameters;
+  s.turnUsage = undefined;
+  s.turnUsageRaw = undefined;
   closeChat(s);
   s.chatCount = 0;
   s.turnText = undefined;
+  s.promptText = text;
+  s.chatMessages = text ? [{ role: 'user', content: capText(text, PHASE_CONTENT_CAP) }] : [];
   openChat(s, sessionId);
 }
 
@@ -590,6 +936,14 @@ export function otelTurnEnd(sessionId: string, failed: boolean): void {
   if (pendingCompactions.has(sessionId)) {
     otelCompactionEnd(sessionId, { extraAttrs: { 'compact.summary': 'missing' } });
   }
+  // Stamp the turn aggregate onto the last generation before it closes.
+  // Earlier chat iterations stay usage-free so Langfuse does not multiply
+  // the same ACP totals across the tool loop.
+  if (s.chat && s.turnUsage && s.turnUsageRaw) {
+    stampChatUsage(s.chat, s.turnUsageRaw, s.turnUsage);
+  }
+  s.turnUsage = undefined;
+  s.turnUsageRaw = undefined;
   closeChat(s);
   s.turn.end();
   s.turn = undefined;
@@ -639,20 +993,108 @@ const TOOL_CONTENT_CAP = 4096;
 const TURN_ROOT_WATCHDOG_MS = 30 * 60 * 1000;
 const PHASE_CONTENT_CAP = 16384;
 
-export function otelToolStart(sessionId: string, toolCallId: string, title: string, rawInput?: unknown): void {
+/** Write/todo verbs some agents put in `rawInput.command` instead of a shell command. */
+const TOOL_SUB_VERBS = /^(create|strreplace|insert|append|write|edit|delete|remove|complete|add|list|view|update)$/i;
+
+/** Bare titles adapters use for a shell call before the command is known. */
+const SHELL_TOOL_TITLES = /^(bash|sh|zsh|shell|terminal|exec_command|shell_command)$/i;
+
+/** Shell command carried on a tool call, including the nested `arguments` shape. */
+function shellCommandFromRawInput(rawInput: unknown): string {
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+    return '';
+  }
+  const ri = rawInput as Record<string, unknown>;
+  if (typeof ri.command === 'string' && ri.command.trim()) {
+    return ri.command.trim();
+  }
+  if (Array.isArray(ri.command)) {
+    return ri.command.map(String).join(' ').trim();
+  }
+  if (typeof ri.cmd === 'string' && ri.cmd.trim()) {
+    return ri.cmd.trim();
+  }
+  const args = ri.arguments;
+  if (args && typeof args === 'object' && !Array.isArray(args)) {
+    const nested = args as Record<string, unknown>;
+    for (const key of ['cmd', 'command'] as const) {
+      const value = nested[key];
+      if (typeof value === 'string' && value.trim()) {
+        return value.trim();
+      }
+    }
+  }
+  return '';
+}
+
+/** Title is a command line rather than a tool name or a human description. */
+function titleLooksLikeShellCommand(title: string): boolean {
+  const trimmed = title.trim();
+  if (!trimmed) {
+    return false;
+  }
+  if (/^Running:/i.test(trimmed) || /^`.+`$/.test(trimmed)) {
+    return true;
+  }
+  if (/[|&;<>]/.test(trimmed)) {
+    return true;
+  }
+  const first = trimmed.split(/\s+/)[0] ?? '';
+  // Human titles such as "Read File" start with a capital. A command line starts
+  // with the program name: "curl -s example", "rtk git status".
+  return /\s/.test(trimmed) && /^[a-z0-9_./~-]+$/.test(first);
+}
+
+/** Stable tool identity for span names and `gen_ai.tool.name`.
+ *  Shell calls are named Bash. The command stays in Input, not in the name. */
+export function stableToolName(title: string, rawInput?: unknown): string {
+  const trimmed = title.trim() || 'tool';
+  const command = shellCommandFromRawInput(rawInput);
+  if (command && !TOOL_SUB_VERBS.test(command)) {
+    return 'Bash';
+  }
+  if (SHELL_TOOL_TITLES.test(trimmed) || titleLooksLikeShellCommand(trimmed)) {
+    return 'Bash';
+  }
+  if (/^[A-Za-z0-9_.:-]+$/.test(trimmed)) {
+    return trimmed;
+  }
+  const first = trimmed.split(/\s+/)[0] ?? '';
+  return first || 'tool';
+}
+
+function isSubagentTool(name: string): boolean {
+  return /^(task|agent|dispatch_agent)$/i.test(name) || /subagent/i.test(name);
+}
+
+export function otelToolStart(
+  sessionId: string,
+  toolCallId: string,
+  title: string,
+  rawInput?: unknown,
+  parentToolCallId?: string,
+): void {
   const s = registry.get(sessionId);
   if (!s || !toolCallId || s.tools.has(toolCallId)) {
     // A repeated tool_call for an open id must not orphan the span already running.
     return;
   }
-  const attrs: Record<string, string> = {
-    'gen_ai.operation.name': 'execute_tool',
-    'gen_ai.tool.name': title,
+  const toolName = stableToolName(title, rawInput);
+  const subagent = isSubagentTool(toolName);
+  const attrs: Record<string, string | boolean> = {
+    'gen_ai.operation.name': subagent ? 'invoke_agent' : 'execute_tool',
+    'gen_ai.tool.name': toolName,
     'gen_ai.tool.call.id': toolCallId,
     'acp.session_id': sessionId,
     'langfuse.session.id': sessionId,
+    'gen_ai.conversation.id': sessionId,
+    'langfuse.observation.type': subagent ? 'agent' : 'tool',
     ...clientAttrs(),
   };
+  if (subagent) {
+    attrs['gen_ai.agent.name'] = toolName;
+    attrs['gen_ai.agent.invocation.root'] = false;
+  }
   if (rawInput !== undefined) {
     // Opt-in content discipline (gen_ai conventions): preview only, not the body.
     attrs['gen_ai.tool.input_preview'] = JSON.stringify(rawInput).slice(0, 200);
@@ -668,7 +1110,15 @@ export function otelToolStart(sessionId: string, toolCallId: string, title: stri
   if (!s.turn) {
     return;
   }
-  s.tools.set(toolCallId, startChild(s.turn, `execute_tool ${title}`, attrs));
+  const parent = (parentToolCallId && s.tools.get(parentToolCallId)) || s.turn;
+  const spanName = subagent ? `invoke_agent ${toolName}` : `execute_tool ${toolName}`;
+  s.tools.set(toolCallId, startChild(parent, spanName, attrs as Record<string, SpanAttr>));
+  if (rawInput !== undefined || title) {
+    s.chatMessages.push({
+      role: 'assistant',
+      content: capText(`tool ${toolName}`, PHASE_CONTENT_CAP),
+    });
+  }
 }
 
 export function otelToolEnd(sessionId: string, toolCallId: string, failed: boolean, rawOutput?: unknown): void {
@@ -759,6 +1209,8 @@ export interface OtelToolUpdate {
   rawOutput?: unknown;
   /** ACP content blocks — many tools report results here, not in rawOutput. */
   content?: unknown;
+  /** Parent tool id when an adapter reports nested/subagent calls. */
+  parentToolCallId?: string | null;
   /**
    * ACP _meta passthrough. The compaction lifecycle is identified by
    * `_meta.contextCompaction`; adapters attach trigger/token/summary stats
@@ -770,6 +1222,7 @@ export interface OtelToolUpdate {
     compactPreTokens?: number;
     compactPostTokens?: number;
     compactSummary?: string;
+    parentToolCallId?: string;
   };
 }
 
@@ -865,13 +1318,25 @@ export function otelSessionUpdate(sessionId: string, update: OtelToolUpdate | un
     if (s) {
       closeChat(s);
     }
-    otelToolStart(sessionId, id, update.title || 'tool', update.rawInput);
+    const parentId =
+      (typeof update.parentToolCallId === 'string' && update.parentToolCallId) ||
+      (typeof update._meta?.parentToolCallId === 'string' && update._meta.parentToolCallId) ||
+      undefined;
+    otelToolStart(sessionId, id, update.title || 'tool', update.rawInput, parentId);
   } else if (update.sessionUpdate !== 'tool_call_update') {
     return;
   }
   if (update.status === 'completed' || update.status === 'failed') {
     // Many tools report results in ACP content blocks, not rawOutput.
-    otelToolEnd(sessionId, id, update.status === 'failed', update.rawOutput ?? update.content);
+    const toolOutput = update.rawOutput ?? update.content;
+    otelToolEnd(sessionId, id, update.status === 'failed', toolOutput);
+    const traced = registry.get(sessionId);
+    if (traced && toolOutput !== undefined) {
+      traced.chatMessages.push({
+        role: 'tool',
+        content: capText(typeof toolOutput === 'string' ? toolOutput : JSON.stringify(toolOutput), TOOL_CONTENT_CAP),
+      });
+    }
     // The model thinks again for the next iteration.
     const s = registry.get(sessionId);
     if (s?.turn) {
@@ -897,6 +1362,461 @@ export function otelSessionEnd(sessionId: string): void {
   if (s.turn) {
     s.turn.end();
   }
+  endPendingVoice(sessionId, 'session ended before the dictated prompt was sent');
+}
+
+const DICTATION_WATCHDOG_MS = 10 * 60 * 1000;
+
+interface DictationTrace {
+  id: number;
+  /** `dictate-prompt` span. A child of the pending turn root when the take joins a session. */
+  root: Span;
+  /** True when `root` is nested under the turn that the next send will continue. */
+  joined: boolean;
+  receive?: Span;
+  stt?: Span;
+  corrector?: Span;
+  sessionId: string | null;
+  watchdog?: ReturnType<typeof setTimeout>;
+  audioRef: Record<string, unknown>;
+}
+
+let dictation: DictationTrace | undefined;
+let dictationSeq = 0;
+
+interface PendingVoiceTurn {
+  sessionId: string;
+  root: Span;
+  watchdog?: ReturnType<typeof setTimeout>;
+  lastTranscript?: string;
+}
+
+/** Turn roots opened by dictation and waiting for the matching send. */
+const pendingVoice = new Map<string, PendingVoiceTurn>();
+
+function endPendingVoice(sessionId: string, reason: string): void {
+  const pending = pendingVoice.get(sessionId);
+  if (!pending) {
+    return;
+  }
+  if (pending.watchdog) {
+    clearTimeout(pending.watchdog);
+    pending.watchdog = undefined;
+  }
+  pendingVoice.delete(sessionId);
+  if (pending.lastTranscript) {
+    pending.root.setAttribute('langfuse.observation.output', transcriptOutput(pending.lastTranscript));
+  } else {
+    pending.root.setAttribute('langfuse.observation.output', capText(reason, PHASE_CONTENT_CAP));
+  }
+  pending.root.setStatus({ code: SpanStatusCode.ERROR, message: reason });
+  pending.root.end();
+}
+
+function resetDictation(): void {
+  if (dictation) {
+    if (dictation.watchdog) {
+      clearTimeout(dictation.watchdog);
+    }
+    dictation.stt?.end();
+    dictation.corrector?.end();
+    dictation.receive?.end();
+    dictation.root.end();
+    dictation = undefined;
+  }
+  for (const sessionId of [...pendingVoice.keys()]) {
+    endPendingVoice(sessionId, 'dictation reset');
+  }
+}
+
+/**
+ * Open the turn root that a later send will continue. Dictation starts before
+ * `otelTurnStart`, and a span cannot change trace id, so the chat turn adopts
+ * this root instead of starting a second trace.
+ */
+function ensurePendingVoice(sessionId: string, audioRef: Record<string, unknown>): PendingVoiceTurn | undefined {
+  const existing = pendingVoice.get(sessionId);
+  if (existing) {
+    return existing;
+  }
+  const s = registry.get(sessionId);
+  if (!s || !tracer) {
+    return undefined;
+  }
+  const stableName = turnRootName(s);
+  const root = tracer.startSpan(stableName, {
+    kind: SpanKind.INTERNAL,
+    attributes: {
+      ...turnRootAttrs(sessionId, s, ''),
+      'langfuse.observation.input': audioRefJson(audioRef),
+      'langfuse.trace.tags': ['client:vscode-acp', `agent:${s.agentName ?? 'unknown'}`, 'feature:dictation'],
+    },
+  });
+  const pending: PendingVoiceTurn = { sessionId, root };
+  pending.watchdog = setTimeout(() => {
+    if (pendingVoice.get(sessionId)?.root === root) {
+      if (dictation?.sessionId === sessionId) {
+        otelDictationEnd(dictation.id, {
+          failed: true,
+          reason: 'dictation watchdog: still open after deadline',
+        });
+      }
+      endPendingVoice(sessionId, 'dictated prompt was not sent');
+    }
+  }, TURN_ROOT_WATCHDOG_MS);
+  pendingVoice.set(sessionId, pending);
+  return pending;
+}
+
+function readOtelUserId(): void {
+  otelUserId =
+    vscode.workspace.getConfiguration('acp').get<string>('otel.userId')?.trim() || 'zaedinzeng';
+}
+
+function dictationAttrs(sessionId: string | null): Record<string, string | string[]> {
+  return {
+    ...clientAttrs(),
+    'langfuse.trace.tags': ['client:vscode-acp', 'feature:dictation'],
+    ...(sessionId
+      ? {
+          'langfuse.session.id': sessionId,
+          'acp.session_id': sessionId,
+          'gen_ai.conversation.id': sessionId,
+        }
+      : {}),
+  };
+}
+
+function currentDictation(id: number): DictationTrace | undefined {
+  return dictation?.id === id ? dictation : undefined;
+}
+
+function spanPropagation(span: Span, sessionId: string | null): Record<string, string> {
+  const sc = span.spanContext();
+  if (!sc?.traceId || !sc?.spanId) {
+    return {};
+  }
+  const flags = (sc.traceFlags & 1) === 1 ? '01' : '00';
+  const headers: Record<string, string> = {
+    traceparent: `00-${sc.traceId}-${sc.spanId}-${flags}`,
+    'x-user-id': otelUserId,
+  };
+  if (sessionId) {
+    headers['x-session-id'] = sessionId;
+  }
+  return headers;
+}
+
+function audioRefJson(ref: Record<string, unknown>): string {
+  return capJson(ref, PHASE_CONTENT_CAP);
+}
+
+function transcriptOutput(text: string | undefined): string {
+  const value = (text ?? '').trim();
+  return value ? capText(value, PHASE_CONTENT_CAP) : '(empty)';
+}
+
+/**
+ * Open one dictation take. When the ACP session is already tracing, the take
+ * nests under the turn root that the next send continues. A take with no
+ * session stays its own `dictate-prompt` trace. A new take supersedes any
+ * take still open.
+ */
+export function otelDictationStart(opts: {
+  sessionId: string | null;
+  sampleRate?: number;
+  retry?: boolean;
+}): number | undefined {
+  readOtelUserId();
+  if (!ensureInit()) {
+    return undefined;
+  }
+  if (dictation) {
+    otelDictationEnd(dictation.id, { failed: true, reason: 'superseded' });
+  }
+  const id = ++dictationSeq;
+  const sessionId = opts.sessionId;
+  const audioRef: Record<string, unknown> = {
+    format: 'wav',
+    sample_rate: opts.sampleRate ?? 16000,
+    input_type: 'voice',
+    retry: Boolean(opts.retry),
+  };
+  const stableName = 'dictate-prompt';
+  const pending = sessionId ? ensurePendingVoice(sessionId, audioRef) : undefined;
+  const takeAttrs: Record<string, SpanAttr> = {
+    'langfuse.observation.type': 'span',
+    'langfuse.observation.input': audioRefJson(audioRef),
+    ...dictationAttrs(sessionId),
+  };
+  const root = pending
+    ? startChild(pending.root, stableName, takeAttrs)
+    : tracer!.startSpan(stableName, {
+        kind: SpanKind.INTERNAL,
+        attributes: {
+          ...takeAttrs,
+          'langfuse.trace.name': stableName,
+        },
+      });
+  const receive = opts.retry
+    ? undefined
+    : startChild(root, 'receive-audio', {
+        'langfuse.observation.type': 'span',
+        'langfuse.observation.input': audioRefJson(audioRef),
+        ...dictationAttrs(sessionId),
+      });
+  dictation = { id, root, joined: Boolean(pending), receive, sessionId, audioRef };
+  dictation.watchdog = setTimeout(() => {
+    if (dictation?.id === id) {
+      otelDictationEnd(id, {
+        failed: true,
+        reason: 'dictation watchdog: still open after deadline',
+      });
+    }
+  }, DICTATION_WATCHDOG_MS);
+  return id;
+}
+
+/** Finish the capture span with WAV metadata. Raw audio is never stored. */
+export function otelDictationReceiveEnd(
+  id: number,
+  info: {
+    bytes?: number;
+    durationSec?: number;
+    sampleRate?: number;
+    channels?: number;
+    failed?: boolean;
+    reason?: string;
+  },
+): void {
+  const d = currentDictation(id);
+  if (!d?.receive) {
+    return;
+  }
+  const audioRef = {
+    ...d.audioRef,
+    ...(info.bytes !== undefined ? { bytes: info.bytes } : {}),
+    ...(info.durationSec !== undefined ? { duration_sec: info.durationSec } : {}),
+    ...(info.sampleRate !== undefined ? { sample_rate: info.sampleRate } : {}),
+    ...(info.channels !== undefined ? { channels: info.channels } : {}),
+  };
+  d.audioRef = audioRef;
+  d.root.setAttribute('langfuse.observation.input', audioRefJson(audioRef));
+  d.receive.setAttributes({
+    'langfuse.observation.output': audioRefJson(audioRef),
+    ...(info.bytes !== undefined ? { 'audio.bytes': String(info.bytes) } : {}),
+    ...(info.durationSec !== undefined ? { 'audio.duration_sec': String(info.durationSec) } : {}),
+  });
+  if (info.failed) {
+    d.receive.setStatus({
+      code: SpanStatusCode.ERROR,
+      message: info.reason ?? 'receive-audio failed',
+    });
+  }
+  d.receive.end();
+  d.receive = undefined;
+}
+
+/** Open one STT hop. Live partials and the final decode share this name. */
+export function otelDictationSttStart(
+  id: number,
+  opts: { isFinal: boolean; audioBytes: number; sampleRate?: number; durationSec?: number },
+): void {
+  const d = currentDictation(id);
+  if (!d) {
+    return;
+  }
+  if (d.stt) {
+    d.stt.end();
+    d.stt = undefined;
+  }
+  const input = {
+    format: 'wav',
+    bytes: opts.audioBytes,
+    sample_rate: opts.sampleRate ?? d.audioRef.sample_rate,
+    ...(opts.durationSec !== undefined ? { duration_sec: opts.durationSec } : {}),
+    is_final: opts.isFinal,
+  };
+  d.stt = startChild(d.root, 'transcribe-audio', {
+    'langfuse.observation.type': 'generation',
+    'gen_ai.operation.name': 'transcribe',
+    'langfuse.observation.input': audioRefJson(input),
+    'stt.is_final': String(opts.isFinal),
+    ...dictationAttrs(d.sessionId),
+  });
+}
+
+export function otelDictationSttEnd(
+  id: number,
+  opts: { text?: string; failed?: boolean; reason?: string; minConf?: number; model?: string },
+): void {
+  const d = currentDictation(id);
+  if (!d?.stt) {
+    return;
+  }
+  const model = opts.model?.trim();
+  if (!opts.failed && !model) {
+    throw new Error('transcribe-audio needs the ASR engine that ran');
+  }
+  if (opts.model !== undefined && !model) {
+    throw new Error('transcribe-audio model is empty');
+  }
+  if (model) {
+    const provider = model.includes(':') ? model.slice(0, model.indexOf(':')) : model;
+    d.stt.setAttribute('gen_ai.provider.name', provider);
+    d.stt.setAttribute('gen_ai.request.model', model);
+    d.stt.setAttribute('gen_ai.response.model', model);
+    d.stt.setAttribute('langfuse.observation.model.name', model);
+  }
+  d.stt.setAttribute('langfuse.observation.output', transcriptOutput(opts.text));
+  if (opts.minConf !== undefined) {
+    d.stt.setAttribute('stt.min_confidence', String(opts.minConf));
+  }
+  if (opts.failed) {
+    d.stt.setStatus({
+      code: SpanStatusCode.ERROR,
+      message: opts.reason ?? 'transcribe-audio failed',
+    });
+    if (opts.reason) {
+      d.stt.setAttribute('error.type', opts.reason.slice(0, 120));
+    }
+  }
+  d.stt.end();
+  d.stt = undefined;
+}
+
+/** Open the optional LLM corrector as a generation under the take. */
+export function otelDictationCorrectorStart(
+  id: number,
+  opts: {
+    model: string;
+    input: string;
+    parameters?: Record<string, string | number | boolean>;
+  },
+): void {
+  const d = currentDictation(id);
+  if (!d) {
+    return;
+  }
+  if (d.corrector) {
+    d.corrector.end();
+    d.corrector = undefined;
+  }
+  d.corrector = startChild(d.root, 'correct-transcript', {
+    'langfuse.observation.type': 'generation',
+    'gen_ai.operation.name': 'chat',
+    'gen_ai.provider.name': 'openai',
+    'gen_ai.request.model': opts.model,
+    'langfuse.observation.model.name': opts.model,
+    ...modelParameterAttrs(opts.parameters),
+    'langfuse.observation.input': capText(opts.input, PHASE_CONTENT_CAP),
+    ...dictationAttrs(d.sessionId),
+  });
+}
+
+export function otelDictationCorrectorEnd(
+  id: number,
+  opts: {
+    output?: string;
+    acted?: boolean;
+    failed?: boolean;
+    reason?: string;
+    usage?: { input?: number; output?: number };
+  },
+): void {
+  const d = currentDictation(id);
+  if (!d?.corrector) {
+    return;
+  }
+  d.corrector.setAttribute('langfuse.observation.output', transcriptOutput(opts.output));
+  if (opts.acted !== undefined) {
+    d.corrector.setAttribute('corrector.acted', String(opts.acted));
+  }
+  if (opts.usage?.input !== undefined) {
+    d.corrector.setAttribute('gen_ai.usage.input_tokens', opts.usage.input);
+  }
+  if (opts.usage?.output !== undefined) {
+    d.corrector.setAttribute('gen_ai.usage.output_tokens', opts.usage.output);
+  }
+  if (opts.failed) {
+    d.corrector.setStatus({
+      code: SpanStatusCode.ERROR,
+      message: opts.reason ?? 'correct-transcript failed',
+    });
+  }
+  d.corrector.end();
+  d.corrector = undefined;
+}
+
+/**
+ * W3C headers for the open dictation hop. STT and the corrector send these
+ * so asr-gateway and the proxy join the take instead of opening orphan traces.
+ */
+export function otelDictationPropagation(id?: number): Record<string, string> {
+  const d = id === undefined ? dictation : currentDictation(id);
+  if (!d) {
+    return {};
+  }
+  const span = d.stt ?? d.corrector ?? d.root;
+  return spanPropagation(span, d.sessionId);
+}
+
+/** End the take. Idempotent for a stale id after a newer take started. */
+export function otelDictationEnd(
+  id: number,
+  opts?: { output?: string; failed?: boolean; reason?: string },
+): void {
+  const d = currentDictation(id);
+  if (!d) {
+    return;
+  }
+  if (d.watchdog) {
+    clearTimeout(d.watchdog);
+    d.watchdog = undefined;
+  }
+  if (d.stt) {
+    d.stt.setStatus({
+      code: SpanStatusCode.ERROR,
+      message: opts?.reason ?? 'dictation ended with transcribe-audio still open',
+    });
+    d.stt.end();
+    d.stt = undefined;
+  }
+  if (d.corrector) {
+    d.corrector.setStatus({
+      code: SpanStatusCode.ERROR,
+      message: opts?.reason ?? 'dictation ended with correct-transcript still open',
+    });
+    d.corrector.end();
+    d.corrector = undefined;
+  }
+  if (d.receive) {
+    d.receive.setStatus({
+      code: SpanStatusCode.ERROR,
+      message: opts?.reason ?? 'dictation ended with receive-audio still open',
+    });
+    d.receive.end();
+    d.receive = undefined;
+  }
+  if (opts?.output !== undefined) {
+    d.root.setAttribute('langfuse.observation.output', transcriptOutput(opts.output));
+  } else if (opts?.reason) {
+    d.root.setAttribute('langfuse.observation.output', capText(opts.reason, PHASE_CONTENT_CAP));
+  }
+  if (opts?.failed) {
+    d.root.setStatus({
+      code: SpanStatusCode.ERROR,
+      message: opts.reason ?? 'dictation failed',
+    });
+  }
+  d.root.end();
+  if (d.joined && d.sessionId && !opts?.failed && opts?.output !== undefined) {
+    const pending = pendingVoice.get(d.sessionId);
+    if (pending) {
+      pending.lastTranscript = opts.output;
+    }
+  }
+  dictation = undefined;
 }
 
 /**
@@ -904,6 +1824,12 @@ export function otelSessionEnd(sessionId: string): void {
  * collector cannot hold up extension-host shutdown.
  */
 export async function otelShutdown(timeoutMs = 1000): Promise<void> {
+  if (dictation) {
+    otelDictationEnd(dictation.id, { failed: true, reason: 'otel shutdown' });
+  }
+  for (const sessionId of [...pendingVoice.keys()]) {
+    endPendingVoice(sessionId, 'otel shutdown');
+  }
   for (const sessionId of [...registry.keys()]) {
     otelSessionEnd(sessionId);
   }

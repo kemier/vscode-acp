@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { EventEmitter } from 'node:events';
-import { otelSessionStart, otelTurnStart, otelTurnEnd, otelSessionEnd, otelSetTurnModel, otelTurnContext, otelTurnMeta, runWithTurnContext, runWithContext } from '../utils/OtelTrace';
+import { otelSessionStart, otelTurnStart, otelTurnEnd, otelSessionEnd, otelSetTurnModel, otelReleaseTurnModel, otelSetTurnModelParameters, otelSetTurnUsage, acpTurnUsageFromPayload, otelTurnContext, otelTurnMeta, runWithTurnContext, runWithContext } from '../utils/OtelTrace';
 
 import type {
   NewSessionResponse,
@@ -77,6 +77,12 @@ export interface SessionInfo {
    *  a reasoning_effort configOption when the agent doesn't support
    *  session/set_config_option. */
   kiroEffort?: string;
+  /** Model id reported by Cursor/Grok `_meta` / `_x.ai` notifications.
+   *  Auto reports `default`. Unset until that report arrives, because
+   *  `session/new` also uses `default` as the picker placeholder. */
+  resolvedModelId?: string;
+  /** Reasoning effort reported alongside the resolved Cursor/Grok model. */
+  resolvedReasoningEffort?: string;
   /** True when configOptions were synthesized from legacy data (not
    *  provided by the agent). Prevents setModel from routing to
    *  setConfigOption (which would cause infinite recursion). */
@@ -646,6 +652,7 @@ export class SessionManager extends EventEmitter {
 
       // Wire up _kiro.dev/metadata handler (Kiro CLI sends context usage % and effort)
       this.wireKiroMetadataHandler(connInfo, agentName);
+      this.wireXaiNotificationHandler(connInfo);
 
       // Cache capabilities from the initialize response so that
       // disconnectAgent can check session/close support, etc.
@@ -1087,7 +1094,12 @@ export class SessionManager extends EventEmitter {
     // the prompt stream below) can run inside its context — that is what nests
     // the gateway-side embedding / L1-extraction spans under the turn trace in
     // Langfuse instead of leaving them as standalone roots.
-    otelTurnStart(sessionId, text, session.models?.currentModelId);
+    otelTurnStart(
+      sessionId,
+      text,
+      this.tracingModelId(session),
+      this.tracingModelParameters(session),
+    );
     let pendingL1Blocks: ContentBlock[] = [];
     if (memoryInjectMode !== 'none' && this.memoryProvider) {
       try {
@@ -1287,6 +1299,7 @@ export class SessionManager extends EventEmitter {
           _meta: otelTurnMeta(sessionId),
         }),
       );
+      this.notePromptTraceMeta(sessionId, response);
 
       if (memDebug) {
         log(
@@ -1580,6 +1593,11 @@ export class SessionManager extends EventEmitter {
       this.updateEffortPickerVisibility(session);
     }
     this.emit('model-changed', sessionId, modelId);
+    if (modelId.trim() === 'default') {
+      session.resolvedModelId = undefined;
+      session.resolvedReasoningEffort = undefined;
+    }
+    this.syncTracingFromSession(session);
   }
 
   /**
@@ -1850,19 +1868,30 @@ export class SessionManager extends EventEmitter {
       return;
     }
     log(`sendSlashCommand: session=${sessionId}, command="${command}"`);
+    otelTurnStart(
+      sessionId,
+      command,
+      this.tracingModelId(session),
+      this.tracingModelParameters(session),
+    );
+    let turnFailed = false;
     try {
       this.inFlightPromptSessions.add(sessionId);
       if (DEBUG_LIVE) {
         log(`sendSlashCommand: IN-FLIGHT ADD session=${sessionId} command="${command}"`);
       }
-      await connInfo.connection.prompt({
-        sessionId,
-        prompt: [{ type: 'text', text: command }],
-        _meta: otelTurnMeta(sessionId),
-      });
+      await runWithTurnContext(sessionId, () =>
+        connInfo.connection.prompt({
+          sessionId,
+          prompt: [{ type: 'text', text: command }],
+          _meta: otelTurnMeta(sessionId),
+        }),
+      );
     } catch (e: any) {
+      turnFailed = true;
       log(`sendSlashCommand: failed for session ${sessionId}: ${e?.message ?? e}`);
     } finally {
+      otelTurnEnd(sessionId, turnFailed);
       this.inFlightPromptSessions.delete(sessionId);
       if (DEBUG_LIVE) {
         log(`sendSlashCommand: IN-FLIGHT DELETE session=${sessionId} command="${command}"`);
@@ -1951,6 +1980,190 @@ export class SessionManager extends EventEmitter {
    * Used by both the setter response and the `config_option_update`
    * push-notification handler.
    */
+  /** Model id for tracing. A confirmed Auto report is `default`. The
+   *  `session/new` picker placeholder is also `default`, and that placeholder
+   *  is not recorded until Cursor/Grok reports the turn model. */
+  tracingModelId(session: SessionInfo): string | undefined {
+    const resolved = session.resolvedModelId?.trim();
+    if (resolved) {
+      return resolved;
+    }
+    const fromCfg = this.modelIdFromConfigOptions(session.configOptions);
+    if (fromCfg && fromCfg !== 'default') {
+      return fromCfg;
+    }
+    const legacy = session.models?.currentModelId?.trim();
+    if (legacy && legacy !== 'default') {
+      return legacy;
+    }
+    return undefined;
+  }
+
+  tracingModelParameters(session: SessionInfo): Record<string, string | boolean> {
+    const params: Record<string, string | boolean> = {};
+    const picker = this.pickerModelId(session);
+    const effort =
+      session.resolvedReasoningEffort?.trim() ||
+      (picker === 'default' ? '' : this.configOptionValue(session.configOptions, 'reasoning_effort')) ||
+      session.kiroEffort?.trim() ||
+      '';
+    if (effort) {
+      params.reasoning_effort = effort;
+    }
+    const fast = this.configOptionValue(session.configOptions, 'fast');
+    if (fast === 'true' || fast === 'false') {
+      params.fast = fast === 'true';
+    }
+    return params;
+  }
+
+  private modelIdFromConfigOptions(configOptions: SessionConfigOption[] | null | undefined): string {
+    if (!Array.isArray(configOptions)) {
+      return '';
+    }
+    for (const option of configOptions) {
+      const cat = String((option as { category?: unknown }).category || '').toLowerCase();
+      const id = String((option as { id?: unknown }).id || '').toLowerCase();
+      if (cat === 'model' || id === 'model') {
+        const value = (option as { currentValue?: unknown }).currentValue;
+        return typeof value === 'string' ? value.trim() : '';
+      }
+    }
+    return '';
+  }
+
+  private configOptionValue(
+    configOptions: SessionConfigOption[] | null | undefined,
+    optionId: string,
+  ): string {
+    if (!Array.isArray(configOptions)) {
+      return '';
+    }
+    for (const option of configOptions) {
+      if (String((option as { id?: unknown }).id || '') === optionId) {
+        const value = (option as { currentValue?: unknown }).currentValue;
+        if (typeof value === 'boolean') {
+          return value ? 'true' : 'false';
+        }
+        return typeof value === 'string' ? value.trim() : '';
+      }
+    }
+    return '';
+  }
+
+  private pickerModelId(session: SessionInfo): string {
+    return this.modelIdFromConfigOptions(session.configOptions) || session.models?.currentModelId?.trim() || '';
+  }
+
+  private syncTracingFromSession(session: SessionInfo): void {
+    const modelId = this.tracingModelId(session);
+    if (modelId) {
+      otelSetTurnModel(session.sessionId, modelId);
+    } else if (this.pickerModelId(session) === 'default') {
+      // Picker is Auto and this turn has not reported a model yet. A concrete
+      // name from an earlier picker selection must not ride along.
+      otelReleaseTurnModel(session.sessionId);
+    }
+    otelSetTurnModelParameters(session.sessionId, this.tracingModelParameters(session));
+  }
+
+  private noteResolvedModel(
+    sessionId: string,
+    modelId: string | null | undefined,
+    reasoningEffort?: string | null,
+  ): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      return;
+    }
+    const id = modelId?.trim();
+    if (id) {
+      session.resolvedModelId = id;
+    }
+    const effort = reasoningEffort?.trim();
+    if (effort) {
+      session.resolvedReasoningEffort = effort;
+    } else if (id === 'default') {
+      session.resolvedReasoningEffort = undefined;
+    }
+    this.syncTracingFromSession(session);
+  }
+
+  private notePromptTraceMeta(sessionId: string, response: unknown): void {
+    const meta = (response as { _meta?: Record<string, unknown> } | null)?._meta;
+    if (!meta || typeof meta !== 'object') {
+      return;
+    }
+    const usage = acpTurnUsageFromPayload(meta);
+    const modelId =
+      (typeof meta.modelId === 'string' ? meta.modelId : '') || usage?.modelId || '';
+    const effort =
+      typeof meta.reasoningEffort === 'string'
+        ? meta.reasoningEffort
+        : typeof meta.reasoning_effort === 'string'
+          ? meta.reasoning_effort
+          : '';
+    if (modelId || effort) {
+      this.noteResolvedModel(sessionId, modelId, effort);
+    }
+    if (usage) {
+      otelSetTurnUsage(sessionId, meta);
+    }
+  }
+
+  private wireXaiNotificationHandler(connInfo: ConnectionInfo): void {
+    connInfo.onXaiNotification = (method: string, params: any) => {
+      if (method === '_x.ai/sessions/changed') {
+        const upserted = Array.isArray(params?.upserted) ? params.upserted : [];
+        for (const row of upserted) {
+          const sessionId = typeof row?.sessionId === 'string' ? row.sessionId : '';
+          if (!sessionId) {
+            continue;
+          }
+          this.noteResolvedModel(
+            sessionId,
+            typeof row?.modelId === 'string' ? row.modelId : '',
+            typeof row?.reasoningEffort === 'string' ? row.reasoningEffort : '',
+          );
+        }
+        return;
+      }
+      const sessionId = typeof params?.sessionId === 'string' ? params.sessionId : '';
+      if (!sessionId) {
+        return;
+      }
+      const update = params?.update && typeof params.update === 'object' ? params.update : params;
+      const kind = String(update?.sessionUpdate || '');
+      if (kind === 'model_changed') {
+        this.noteResolvedModel(
+          sessionId,
+          typeof update?.model_id === 'string'
+            ? update.model_id
+            : typeof update?.modelId === 'string'
+              ? update.modelId
+              : '',
+          typeof update?.reasoning_effort === 'string'
+            ? update.reasoning_effort
+            : typeof update?.reasoningEffort === 'string'
+              ? update.reasoningEffort
+              : '',
+        );
+        return;
+      }
+      if (kind === 'turn_completed' || kind === 'response_completed') {
+        const usage = acpTurnUsageFromPayload(update);
+        const modelId =
+          typeof update?.modelId === 'string'
+            ? update.modelId
+            : usage?.modelId || '';
+        this.noteResolvedModel(sessionId, modelId, '');
+        if (usage) {
+          otelSetTurnUsage(sessionId, update);
+        }
+      }
+    };
+  }
+
   applyConfigOptions(sessionId: string, options: SessionConfigOption[] | null, synthesized = false): void {
     const session = this.sessions.get(sessionId);
     if (!session) {
@@ -1959,8 +2172,14 @@ export class SessionManager extends EventEmitter {
       this.pendingConfigOptions.set(sessionId, options ?? []);
       return;
     }
+    const previousPicker = this.pickerModelId(session);
     // Copy so a later prepend cannot mutate the array the agent response still holds.
     session.configOptions = options ? options.slice() : null;
+    const nextPicker = this.pickerModelId(session);
+    if (nextPicker === 'default' && previousPicker !== 'default') {
+      session.resolvedModelId = undefined;
+      session.resolvedReasoningEffort = undefined;
+    }
     // Track whether these options were synthesized from legacy data.
     // synthesizeConfigOptions calls us with synthesized=true.
     // Real agent-provided options (from config_option_update or
@@ -1969,6 +2188,7 @@ export class SessionManager extends EventEmitter {
     session.synthesizedConfigOptions = synthesized;
     this.attachLegacyModeOption(session);
     this.attachFullAccessOption(session);
+    this.syncTracingFromSession(session);
     this.emit('config-options-changed', sessionId, session.configOptions);
   }
 
@@ -2612,6 +2832,7 @@ export class SessionManager extends EventEmitter {
     // fallthrough after stale session), the handler must be set up so
     // that _kiro.dev/metadata notifications are not silently dropped.
     this.wireKiroMetadataHandler(connInfo, agentName);
+    this.wireXaiNotificationHandler(connInfo);
     return connInfo;
   }
 
@@ -3103,7 +3324,8 @@ export class SessionManager extends EventEmitter {
       placeholder.models = (response as any).models ?? null;
       // The model list lands asynchronously; backfill the open turn's chat
       // spans so their Langfuse rows carry the Provided Model Name.
-      otelSetTurnModel(sessionId, placeholder.models?.currentModelId);
+      otelSetTurnModel(sessionId, this.tracingModelId(placeholder));
+      otelSetTurnModelParameters(sessionId, this.tracingModelParameters(placeholder));
       placeholder.configOptions = (response as any).configOptions ?? null;
       placeholder.availableCommands = (response as any).availableCommands ?? placeholder.availableCommands;
 

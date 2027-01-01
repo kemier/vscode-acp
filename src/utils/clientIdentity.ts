@@ -8,6 +8,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { context, trace } from '@opentelemetry/api';
+import { currentOtelUserId } from './OtelTrace';
 
 export const CLIENT_INSTANCE_ID = randomUUID().slice(0, 8);
 
@@ -53,5 +54,6 @@ export function proxyHeaders(sessionId?: string): Record<string, string> {
     ...clientAttributionHeaders(),
     ...activeTraceparent(),
     ...(sessionId ? { 'x-session-id': sessionId } : {}),
+    'x-user-id': currentOtelUserId(),
   };
 }

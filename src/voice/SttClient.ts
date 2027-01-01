@@ -282,7 +282,8 @@ async function postTranscription(
   cfg: SttConfig,
   timeoutMs: number,
   allowEmpty = false,
-): Promise<{ text: string; source: string; minConf?: number }> {
+  extraHeaders?: Record<string, string>,
+): Promise<{ text: string; source: string; minConf?: number; engine: string }> {
   const form = new FormData();
   form.append('file', new Blob([new Uint8Array(audio)], { type: 'audio/wav' }), filename);
   form.append('model', cfg.model || 'whisper-1');
@@ -297,7 +298,7 @@ async function postTranscription(
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
   try {
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...(extraHeaders ?? {}) };
     if (cfg.apiKey.trim()) {
       headers['authorization'] = `Bearer ${cfg.apiKey.trim()}`;
     }
@@ -311,7 +312,7 @@ async function postTranscription(
       const body = (await res.text().catch(() => '')).slice(0, 300);
       throw new SttError(`Voice input: STT endpoint returned HTTP ${res.status}. ${body}`, res.status);
     }
-    const json = (await res.json()) as { text?: unknown };
+    const json = (await res.json()) as { text?: unknown; engine?: unknown };
     // Check for an in-body error BEFORE judging the transcript: a 200 with an
     // error object means the backend never looked at the audio.
     const embedded = extractEmbeddedError(json);
@@ -332,7 +333,14 @@ async function postTranscription(
       .map((s) => s.confidence)
       .filter((c): c is number => typeof c === 'number');
     const minConf = confs.length > 0 ? Math.min(...confs) : undefined;
-    return { text, source: describeSttSource(res.headers.get('x-stt-source')), minConf };
+    const headerEngine = (res.headers.get('x-stt-engine') || '').trim();
+    const bodyEngine = typeof json.engine === 'string' ? json.engine.trim() : '';
+    return {
+      text,
+      source: describeSttSource(res.headers.get('x-stt-source')),
+      minConf,
+      engine: bodyEngine || headerEngine,
+    };
   } catch (err) {
     if (err instanceof SttError) {
       throw err;
@@ -352,13 +360,33 @@ async function postTranscription(
  * instead of throwing — live partials are allowed to be silence. No retry
  * loop: a missed slice is superseded by the next one.
  */
-export async function transcribeWavBytes(wav: Buffer, cfg: SttConfig, timeoutMs: number): Promise<string> {
-  const { text } = await postTranscription(wav, 'partial.wav', cfg, timeoutMs, true);
+export async function transcribeWavBytes(
+  wav: Buffer,
+  cfg: SttConfig,
+  timeoutMs: number,
+  extraHeaders?: Record<string, string>,
+): Promise<string> {
+  const { text } = await transcribeWavBytesDetailed(wav, cfg, timeoutMs, extraHeaders);
   return text;
 }
 
-export async function transcribeAudio(filePath: string, cfg: SttConfig): Promise<string> {
-  const { text } = await transcribeAudioWithConf(filePath, cfg);
+/** Same decode as `transcribeWavBytes`, plus the engine the STT server reported. */
+export async function transcribeWavBytesDetailed(
+  wav: Buffer,
+  cfg: SttConfig,
+  timeoutMs: number,
+  extraHeaders?: Record<string, string>,
+): Promise<{ text: string; engine: string }> {
+  const { text, engine } = await postTranscription(wav, 'partial.wav', cfg, timeoutMs, true, extraHeaders);
+  return { text, engine };
+}
+
+export async function transcribeAudio(
+  filePath: string,
+  cfg: SttConfig,
+  extraHeaders?: Record<string, string>,
+): Promise<string> {
+  const { text } = await transcribeAudioWithConf(filePath, cfg, extraHeaders);
   return text;
 }
 
@@ -370,7 +398,8 @@ export async function transcribeAudio(filePath: string, cfg: SttConfig): Promise
 export async function transcribeAudioWithConf(
   filePath: string,
   cfg: SttConfig,
-): Promise<{ text: string; minConf?: number }> {
+  extraHeaders?: Record<string, string>,
+): Promise<{ text: string; minConf?: number; engine: string }> {
   if (!cfg.endpoint.trim()) {
     throw new SttError(
       'Voice input: acp.voice.stt.endpoint is not configured. Start a local STT server ' +
@@ -391,14 +420,16 @@ export async function transcribeAudioWithConf(
     }
     try {
       const audio = await fs.promises.readFile(filePath);
-      const { text, source, minConf } = await postTranscription(
+      const { text, source, minConf, engine } = await postTranscription(
         audio,
         path.basename(filePath),
         cfg,
         remaining,
+        false,
+        extraHeaders,
       );
       log(`[voice] transcribed by ${source}`);
-      return { text, minConf };
+      return { text, minConf, engine };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const delay = delays[Math.min(attempt, delays.length - 1)];

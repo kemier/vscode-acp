@@ -135,6 +135,7 @@
     "out/test/jevJudgeTool.test.js",
     "out/test/terminalHandler.test.js",
     "out/test/otelTrace.test.js",
+    "out/test/sttTraceHeaders.test.js",
     "out/test/memoryDefaults.test.js",
     "out/test/clearPlanBarWipe.test.js",
     "out/test/compactionQueueIdentity.test.js",

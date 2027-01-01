@@ -101,6 +101,7 @@ export function pickExactSkillId(
 }
 
 import { context, trace } from '@opentelemetry/api';
+import { currentOtelUserId } from '../../utils/OtelTrace';
 
 /** 把当前 OTel context 的 traceparent 注入 memory 网关调用：网关透传给
  *  proxy，proxy 的 inbound-join 把 recall/embedding 挂进当前 trace。 */
@@ -205,7 +206,9 @@ export class MemoryHttpClient {
     try {
       const response = await fetch(`${this.endpoint}${path}`, {
         method: 'POST',
-        headers: withTraceparent(this.headers),
+        // Memory isolation user stays in the body. x-user-id is the Langfuse user,
+        // read per request so a session-start config override is picked up.
+        headers: withTraceparent({ ...this.headers, 'x-user-id': currentOtelUserId() }),
         body: JSON.stringify(body),
         signal: controller.signal,
       });
